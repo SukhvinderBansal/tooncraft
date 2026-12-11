@@ -20,7 +20,7 @@ use tooncraft_engine::effects::bend::{self, Tri};
 use tooncraft_engine::effects::render::{self, FullWork};
 use tooncraft_engine::geom::IRect;
 
-use crate::{CANVAS_FORMAT, PARAMS_STRIDE, extent, pipeline, texture_entry, uniform_entry};
+use crate::{CANVAS_FORMAT, PARAMS_STRIDE, ShadersMade, extent, texture_entry, uniform_entry};
 
 /// A pass's numbers, as the shader reads them.
 #[repr(C)]
@@ -169,24 +169,75 @@ fn bytes_of(t: &Option<Tex>, each: u64) -> u64 {
     t.as_ref().map_or(0, |t| u64::from(t.texture.width()) * u64::from(t.texture.height()) * each)
 }
 
-/// The effects' pipelines on a device, and the textures their passes share.
-pub(crate) struct EffectPasses {
-    layout: wgpu::BindGroupLayout,
-    rows: wgpu::RenderPipeline,
-    bounds: wgpu::RenderPipeline,
-    pixelate: wgpu::RenderPipeline,
-    adjust: wgpu::RenderPipeline,
+/// The effects' passes, each drawn with a pipeline of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Each row's painted span, and the box round them (see `painted_box`).
+    Rows,
+    Bounds,
+    Pixelate,
+    Adjust,
     /// A perspective's or a warp's triangles, each laid over those behind it: in place, and from
     /// one working picture into another (see `run_within`).
-    bend: wgpu::RenderPipeline,
-    bend_into: wgpu::RenderPipeline,
+    Bend,
+    BendInto,
     /// The passes of a picture worked on at full size (see `run_full`).
-    shrink: wgpu::RenderPipeline,
-    pixelate_map: wgpu::RenderPipeline,
-    adjust_work: wgpu::RenderPipeline,
-    average_x: wgpu::RenderPipeline,
-    average_y: wgpu::RenderPipeline,
-    mix_back: wgpu::RenderPipeline,
+    Shrink,
+    PixelateMap,
+    AdjustWork,
+    AverageX,
+    AverageY,
+    MixBack,
+}
+
+impl Pass {
+    const ALL: [Pass; 12] = [
+        Pass::Rows,
+        Pass::Bounds,
+        Pass::Pixelate,
+        Pass::Adjust,
+        Pass::Bend,
+        Pass::BendInto,
+        Pass::Shrink,
+        Pass::PixelateMap,
+        Pass::AdjustWork,
+        Pass::AverageX,
+        Pass::AverageY,
+        Pass::MixBack,
+    ];
+
+    /// Its pipeline's label, its fragment shader's entry point and the format it draws into.
+    fn drawn(self) -> (&'static str, &'static str, wgpu::TextureFormat) {
+        match self {
+            Pass::Rows => ("effect rows", "fs_rows", CANVAS_FORMAT),
+            Pass::Bounds => ("effect box", "fs_box", CANVAS_FORMAT),
+            Pass::Pixelate => ("pixelate", "fs_pixelate", CANVAS_FORMAT),
+            Pass::Adjust => ("adjustments", "fs_adjust", CANVAS_FORMAT),
+            Pass::Bend => ("bend", "fs_bend", CANVAS_FORMAT),
+            Pass::BendInto => ("bend into", "fs_bend_into", WORK_FORMAT),
+            Pass::Shrink => ("full shrink", "fs_shrink", WORK_FORMAT),
+            Pass::PixelateMap => ("full pixelate", "fs_pixelate_map", WORK_FORMAT),
+            Pass::AdjustWork => ("full adjustments", "fs_adjust_work", WORK_FORMAT),
+            Pass::AverageX => ("full average across", "fs_average_x", WORK_FORMAT),
+            Pass::AverageY => ("full average down", "fs_average_y", CANVAS_FORMAT),
+            Pass::MixBack => ("full mix back", "fs_mix_back", CANVAS_FORMAT),
+        }
+    }
+}
+
+/// The effects' shaders.
+const SOURCE: &str = include_str!("shaders/effects.wgsl");
+
+/// The effects' pipelines on a device, and the textures their passes share. Each pipeline is made
+/// as its pass is first drawn, its shaders' module with the first of them: a canvas showing no
+/// effect makes none (a tablet's GPU took long over all of them as a canvas opened).
+pub(crate) struct EffectPasses {
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    module: Option<wgpu::ShaderModule>,
+    /// Each pass's pipeline, in the order of [`Pass::ALL`], once made.
+    pipelines: [Option<wgpu::RenderPipeline>; 12],
+    made: ShadersMade,
     /// What a group worked on at full size lays, drawn that large, and the two textures its
     /// passes go between.
     full: Option<Tex>,
@@ -216,26 +267,11 @@ impl EffectPasses {
                 uniform_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT, true, size_of::<Fx>() as u64),
             ],
         });
-        let source = include_str!("shaders/effects.wgsl");
-        let list = wgpu::PrimitiveTopology::TriangleList;
-        let make = |label: &str, fs: &str| {
-            pipeline(device, label, source, &layout, ("vs_full", fs), CANVAS_FORMAT, None, list)
-        };
-        let make_work =
-            |label: &str, fs: &str| pipeline(device, label, source, &layout, ("vs_full", fs), WORK_FORMAT, None, list);
         EffectPasses {
-            rows: make("effect rows", "fs_rows"),
-            bounds: make("effect box", "fs_box"),
-            pixelate: make("pixelate", "fs_pixelate"),
-            adjust: make("adjustments", "fs_adjust"),
-            bend: bend_pipeline(device, &layout, source, ("vs_bend", "fs_bend"), CANVAS_FORMAT),
-            bend_into: bend_pipeline(device, &layout, source, ("vs_bend_into", "fs_bend_into"), WORK_FORMAT),
-            shrink: make_work("full shrink", "fs_shrink"),
-            pixelate_map: make_work("full pixelate", "fs_pixelate_map"),
-            adjust_work: make_work("full adjustments", "fs_adjust_work"),
-            average_x: make_work("full average across", "fs_average_x"),
-            average_y: make("full average down", "fs_average_y"),
-            mix_back: make("full mix back", "fs_mix_back"),
+            pipeline_layout: crate::pipeline_layout(device, "effects", &layout),
+            module: None,
+            pipelines: Default::default(),
+            made: ShadersMade::default(),
             full: None,
             work: [None, None],
             layout,
@@ -254,6 +290,50 @@ impl EffectPasses {
                     | wgpu::TextureUsages::COPY_SRC,
             ),
             used: 0,
+        }
+    }
+
+    /// The shader modules and pipelines made so far.
+    pub(crate) fn made(&self) -> ShadersMade {
+        self.made
+    }
+
+    /// The pipeline of `pass`, made now if it wasn't yet.
+    fn pipeline(&mut self, device: &wgpu::Device, pass: Pass) -> wgpu::RenderPipeline {
+        let slot = pass as usize;
+        if let Some(Some(made)) = self.pipelines.get(slot) {
+            return made.clone();
+        }
+        let made = &mut self.made;
+        let module: &wgpu::ShaderModule =
+            self.module.get_or_insert_with(|| crate::module(device, "effects", SOURCE, made));
+        let (label, fs, format) = pass.drawn();
+        let pipeline = match pass {
+            Pass::Bend => bend_pipeline(device, (module, &self.pipeline_layout), ("vs_bend", fs), format, made),
+            Pass::BendInto => {
+                bend_pipeline(device, (module, &self.pipeline_layout), ("vs_bend_into", fs), format, made)
+            }
+            _ => crate::pipeline(
+                device,
+                label,
+                (module, &self.pipeline_layout),
+                ("vs_full", fs),
+                format,
+                None,
+                wgpu::PrimitiveTopology::TriangleList,
+                made,
+            ),
+        };
+        if let Some(kept) = self.pipelines.get_mut(slot) {
+            *kept = Some(pipeline.clone());
+        }
+        pipeline
+    }
+
+    /// Every pass's pipeline made now (as each would be when first drawn).
+    pub(crate) fn ready_all(&mut self, device: &wgpu::Device) {
+        for pass in Pass::ALL {
+            self.pipeline(device, pass);
         }
     }
 
@@ -380,9 +460,9 @@ impl EffectPasses {
             return Err("no texture for the rows".into());
         };
         let fx = Fx { a: [0.0; 4], size: [w as f32, h as f32, 0.0, 0.0] };
-        let rows = self.rows.clone();
+        let rows = self.pipeline(device, Pass::Rows);
         self.pass((device, queue), encoder, &rows, (view, &corners, &spans), fx, [0, 0, 1, h]);
-        let bounds = self.bounds.clone();
+        let bounds = self.pipeline(device, Pass::Bounds);
         self.pass((device, queue), encoder, &bounds, (&spans, &spans, &corners), fx, [0, 0, 2, 1]);
         crate::submit_so_far(device, queue, encoder);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -467,21 +547,21 @@ impl EffectPasses {
             a: [work.drawn.0 as f32 / w as f32, work.drawn.1 as f32 / h as f32, 0.0, 0.0],
             size: [work.drawn.0 as f32, work.drawn.1 as f32, 0.0, 0.0],
         };
-        let shrink = self.shrink.clone();
+        let shrink = self.pipeline(device, Pass::Shrink);
         self.pass(ends, encoder, &shrink, (&full, &corners, view(at)), fx, whole);
         at = self.worked_on(ends, encoder, effects, ((w, h), work.scale), (&views, at));
         let (dx, dy) = ((work.placed.x0 - corner.0).max(0) as u32, (work.placed.y0 - corner.1).max(0) as u32);
         if !work.averaged() {
             let back = Fx { a: [work.scale, w as f32, h as f32, 0.0], size: [0.0, 0.0, dx as f32, dy as f32] };
-            let pipeline = self.mix_back.clone();
+            let pipeline = self.pipeline(device, Pass::MixBack);
             self.pass(ends, encoder, &pipeline, (view(at), &corners, dst), back, [dx, dy, placed.0, placed.1]);
             return;
         }
         let across = Fx { a: [work.scale, w as f32, 0.0, 0.0], size: [0.0; 4] };
-        let pipeline = self.average_x.clone();
+        let pipeline = self.pipeline(device, Pass::AverageX);
         self.pass(ends, encoder, &pipeline, (view(at), &corners, view(at + 1)), across, [0, 0, placed.0, h]);
         let down = Fx { a: [work.scale, h as f32, 0.0, 0.0], size: [0.0, 0.0, dx as f32, dy as f32] };
-        let pipeline = self.average_y.clone();
+        let pipeline = self.pipeline(device, Pass::AverageY);
         self.pass(ends, encoder, &pipeline, (view(at + 1), &corners, dst), down, [dx, dy, placed.0, placed.1]);
     }
 
@@ -508,12 +588,12 @@ impl EffectPasses {
                         continue;
                     };
                     let maps = self.maps(ends, &cols, &rows);
-                    let pipeline = self.pixelate_map.clone();
+                    let pipeline = self.pipeline(ends.0, Pass::PixelateMap);
                     self.pass(ends, encoder, &pipeline, (src, &maps, dst), Fx { a: [0.0; 4], size }, whole);
                 }
                 EffectKind::Adjustments { hue, saturation, brightness, contrast } => {
                     let a = [*hue, *saturation, *brightness, *contrast];
-                    let pipeline = self.adjust_work.clone();
+                    let pipeline = self.pipeline(ends.0, Pass::AdjustWork);
                     self.pass(ends, encoder, &pipeline, (src, &corners, dst), Fx { a, size }, whole);
                 }
                 _ => continue,
@@ -579,7 +659,7 @@ impl EffectPasses {
             a: [pw as f32 / first.0 as f32, ph as f32 / first.1 as f32, 0.0, 0.0],
             size: [pw as f32, ph as f32, x0 as f32, y0 as f32],
         };
-        let shrink = self.shrink.clone();
+        let shrink = self.pipeline(device, Pass::Shrink);
         let [one, other] = &views;
         self.pass(ends, encoder, &shrink, (view, &corners, one), fx, [0, 0, first.0, first.1]);
         let mut at = 0;
@@ -598,7 +678,7 @@ impl EffectPasses {
                 let (src, dst) = (views.get(at % 2).unwrap_or(&corners), views.get((at + 1) % 2).unwrap_or(&corners));
                 let fx = Fx { a: [w as f32, h as f32, 0.0, 0.0], size: [b.bent.0 as f32, b.bent.1 as f32, 0.0, 0.0] };
                 let tris = bend_vertices(b.tris.clone());
-                let pipeline = self.bend_into.clone();
+                let pipeline = self.pipeline(device, Pass::BendInto);
                 let area = [0, 0, b.bent.0, b.bent.1];
                 self.pass_through(ends, encoder, &pipeline, (src, &corners, dst), (fx, Some(&tris)), area);
                 at += 1;
@@ -608,7 +688,7 @@ impl EffectPasses {
         };
         let placed = work.placed;
         let back = Fx { a: [scale, w as f32, h as f32, 0.0], size: [0.0, 0.0, ox, oy] };
-        let pipeline = self.mix_back.clone();
+        let pipeline = self.pipeline(device, Pass::MixBack);
         let area = [placed.x0 as u32, placed.y0 as u32, placed.width(), placed.height()];
         self.pass(ends, encoder, &pipeline, (views.get(at % 2).unwrap_or(&corners), &corners, view), back, area);
         Ok(())
@@ -679,6 +759,20 @@ impl EffectPasses {
         }
         let (w, h) = (texture.width(), texture.height());
         self.used = renders;
+        // (the box round what the frame paints, for the effects laid from it)
+        let boxed = steps.iter().any(|s| matches!(s, Step::Pixelate(_) | Step::Bend(_)));
+        let found = boxed.then(|| (self.pipeline(device, Pass::Rows), self.pipeline(device, Pass::Bounds)));
+        let pipelines: Vec<wgpu::RenderPipeline> = steps
+            .iter()
+            .map(|step| {
+                let pass = match step {
+                    Step::Pixelate(_) => Pass::Pixelate,
+                    Step::Adjust(_) => Pass::Adjust,
+                    Step::Bend(_) => Pass::Bend,
+                };
+                self.pipeline(device, pass)
+            })
+            .collect();
         self.ready(device, (w, h), steps.len() as u64 + 2);
         let (Some(scratch), Some(spans)) = (self.scratch.as_ref(), self.spans.as_ref()) else { return };
         let size = [w as f32, h as f32, 0.0, 0.0];
@@ -735,9 +829,9 @@ impl EffectPasses {
             next += 1;
         };
         // the box round what the frame paints, for the effects laid from it
-        if steps.iter().any(|s| matches!(s, Step::Pixelate(_) | Step::Bend(_))) {
-            pass(encoder, &self.rows, (view, &self.corners.view, &spans.view), ([0.0; 4], None), (1, h));
-            pass(encoder, &self.bounds, (&spans.view, &spans.view, &self.corners.view), ([0.0; 4], None), (2, 1));
+        if let Some((rows, bounds)) = &found {
+            pass(encoder, rows, (view, &self.corners.view, &spans.view), ([0.0; 4], None), (1, h));
+            pass(encoder, bounds, (&spans.view, &spans.view, &self.corners.view), ([0.0; 4], None), (2, 1));
         }
         // each effect from one texture into the other, the last into the frame's own: an odd
         // count starts from a copy of it
@@ -745,12 +839,11 @@ impl EffectPasses {
         if from_scratch {
             encoder.copy_texture_to_texture(texture.as_image_copy(), scratch.texture.as_image_copy(), extent(w, h));
         }
-        for step in &steps {
+        for (step, pipeline) in steps.iter().zip(&pipelines) {
             let (src, dst) = if from_scratch { (&scratch.view, view) } else { (view, &scratch.view) };
-            let (pipeline, numbers) = match step {
-                Step::Pixelate(a) => (&self.pixelate, (*a, None)),
-                Step::Adjust(a) => (&self.adjust, (*a, None)),
-                Step::Bend(corners) => (&self.bend, ([0.0; 4], Some(corners.as_slice()))),
+            let numbers = match step {
+                Step::Pixelate(a) | Step::Adjust(a) => (*a, None),
+                Step::Bend(corners) => ([0.0; 4], Some(corners.as_slice())),
             };
             pass(encoder, pipeline, (src, &self.corners.view, dst), numbers, (w, h));
             from_scratch = !from_scratch;
@@ -763,25 +856,17 @@ impl EffectPasses {
 /// those laid before it.
 fn bend_pipeline(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    source: &str,
+    (module, layout): (&wgpu::ShaderModule, &wgpu::PipelineLayout),
     (vs, fs): (&str, &str),
     format: wgpu::TextureFormat,
+    made: &mut ShadersMade,
 ) -> wgpu::RenderPipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("bend"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("bend"),
-        bind_group_layouts: &[Some(layout)],
-        immediate_size: 0,
-    });
+    made.pipelines += 1;
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("bend"),
-        layout: Some(&pipeline_layout),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &module,
+            module,
             entry_point: Some(vs),
             compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
@@ -794,7 +879,7 @@ fn bend_pipeline(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
-            module: &module,
+            module,
             entry_point: Some(fs),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {

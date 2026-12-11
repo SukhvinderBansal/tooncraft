@@ -12,7 +12,8 @@ use tooncraft_engine::nested::Nested;
 use tooncraft_engine::raster::Raster;
 
 use crate::{
-    CANVAS_FORMAT, Frame, FrameLayer, Renderer, UNMOVED, WAIT_SLICE, extent, pipeline, uniform_entry, wait_for,
+    CANVAS_FORMAT, Frame, FrameLayer, Renderer, ShadersMade, UNMOVED, WAIT_SLICE, extent, module, pipeline,
+    pipeline_layout, uniform_entry, wait_for,
 };
 
 /// The sums' format: whole numbers a channel (33 passes of 255 fit many times over).
@@ -74,8 +75,11 @@ impl Smoother {
         });
         let list = wgpu::PrimitiveTopology::TriangleList;
         let source = include_str!("shaders/smooth.wgsl");
-        let add = pipeline(device, "smooth add", source, &layout, ("vs_full", "fs_add"), SUMS_FORMAT, None, list);
-        let mean = pipeline(device, "smooth mean", source, &layout, ("vs_full", "fs_mean"), MEAN_FORMAT, None, list);
+        // (one module and layout for both passes)
+        let made = &mut ShadersMade::default();
+        let shaders = (&module(device, "smooth", source, made), &pipeline_layout(device, "smooth", &layout));
+        let add = pipeline(device, "smooth add", shaders, ("vs_full", "fs_add"), SUMS_FORMAT, None, list, made);
+        let mean = pipeline(device, "smooth mean", shaders, ("vs_full", "fs_mean"), MEAN_FORMAT, None, list, made);
         let none = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("smoothing none"),

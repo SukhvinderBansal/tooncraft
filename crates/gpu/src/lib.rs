@@ -1775,6 +1775,8 @@ pub struct Renderer {
     nested_capacity: u64,
     /// The effects run over symbol frames' composites.
     effects: effects::EffectPasses,
+    /// The shader modules and pipelines it made for the canvas (the effects' own counted by them).
+    shaders: ShadersMade,
     composed: Option<u64>,
     layers: HashMap<u64, LayerTex>,
     renders: u64,
@@ -1861,30 +1863,58 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, dynamic: bool, si
     }
 }
 
+/// The shader modules and render pipelines a renderer has made (see [`Renderer::shaders_made`]):
+/// each module's source read and checked, each pipeline built by the GPU's driver, which a tablet's
+/// GPU takes long over as a canvas is opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadersMade {
+    pub modules: u32,
+    pub pipelines: u32,
+}
+
+impl std::ops::Add for ShadersMade {
+    type Output = ShadersMade;
+    fn add(self, other: ShadersMade) -> ShadersMade {
+        ShadersMade { modules: self.modules + other.modules, pipelines: self.pipelines + other.pipelines }
+    }
+}
+
+/// A shader module of `source` (WGSL), counted in `made`.
+fn module(device: &wgpu::Device, label: &str, source: &str, made: &mut ShadersMade) -> wgpu::ShaderModule {
+    made.modules += 1;
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    })
+}
+
+/// The layout of pipelines reading one bind group of `bgl`.
+fn pipeline_layout(device: &wgpu::Device, label: &str, bgl: &wgpu::BindGroupLayout) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
+    })
+}
+
+/// A pipeline drawing with `module`'s entry points `vs` and `fs` into a target of `format`,
+/// counted in `made`.
 fn pipeline(
     device: &wgpu::Device,
     label: &str,
-    source: &str,
-    bgl: &wgpu::BindGroupLayout,
+    (module, layout): (&wgpu::ShaderModule, &wgpu::PipelineLayout),
     (vs, fs): (&str, &str),
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
     topology: wgpu::PrimitiveTopology,
+    made: &mut ShadersMade,
 ) -> wgpu::RenderPipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(bgl)],
-        immediate_size: 0,
-    });
+    made.pipelines += 1;
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
-        layout: Some(&layout),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &module,
+            module,
             entry_point: Some(vs),
             compilation_options: Default::default(),
             buffers: &[],
@@ -1893,7 +1923,7 @@ fn pipeline(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
-            module: &module,
+            module,
             entry_point: Some(fs),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
@@ -1995,18 +2025,36 @@ impl Renderer {
             ],
         });
         let list = wgpu::PrimitiveTopology::TriangleList;
-        let layer_source = concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/layer.wgsl"));
-        let group_source = concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/group.wgsl"));
-        let canvas_pipeline = |label, source, entry, blend| {
-            pipeline(device, label, source, &layer_bgl, ("vs_full", entry), CANVAS_FORMAT, blend, list)
-        };
-        let layer_pipeline = canvas_pipeline("layer", layer_source, "fs_layer", Some(PREMULTIPLIED_OVER));
-        let layer_blend_pipeline = canvas_pipeline("layer blend", layer_source, "fs_layer_blend", None);
-        let group_pipeline = canvas_pipeline("group", group_source, "fs_group", Some(PREMULTIPLIED_OVER));
-        let group_blend_pipeline = canvas_pipeline("group blend", group_source, "fs_group_blend", None);
-        let opaque_pipeline = canvas_pipeline("opaque base", group_source, "fs_opaque", None);
-        let down_pipeline = pipeline(
+        let mut made = ShadersMade::default();
+        // (each module read once, for all the pipelines drawing with it)
+        let layer_module = module(
             device,
+            "layer",
+            concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/layer.wgsl")),
+            &mut made,
+        );
+        let group_module = module(
+            device,
+            "group",
+            concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/group.wgsl")),
+            &mut made,
+        );
+        let layer_layout = pipeline_layout(device, "layer", &layer_bgl);
+        let mut canvas_pipeline = |label, module, entry, blend| {
+            pipeline(device, label, (module, &layer_layout), ("vs_full", entry), CANVAS_FORMAT, blend, list, &mut made)
+        };
+        let layer_pipeline = canvas_pipeline("layer", &layer_module, "fs_layer", Some(PREMULTIPLIED_OVER));
+        let layer_blend_pipeline = canvas_pipeline("layer blend", &layer_module, "fs_layer_blend", None);
+        let group_pipeline = canvas_pipeline("group", &group_module, "fs_group", Some(PREMULTIPLIED_OVER));
+        let group_blend_pipeline = canvas_pipeline("group blend", &group_module, "fs_group_blend", None);
+        let opaque_pipeline = canvas_pipeline("opaque base", &group_module, "fs_opaque", None);
+        // the pipelines of their own, each with its module and layout
+        let mut own_pipeline = |label, source, bgl, entries, format, blend, topology| {
+            let module = module(device, label, source, &mut made);
+            let layout = pipeline_layout(device, label, bgl);
+            pipeline(device, label, (&module, &layout), entries, format, blend, topology, &mut made)
+        };
+        let down_pipeline = own_pipeline(
             "down",
             include_str!("shaders/down.wgsl"),
             &down_bgl,
@@ -2015,8 +2063,7 @@ impl Renderer {
             None,
             list,
         );
-        let display_pipeline = pipeline(
-            device,
+        let display_pipeline = own_pipeline(
             "display",
             include_str!("shaders/display.wgsl"),
             &display_bgl,
@@ -2025,8 +2072,7 @@ impl Renderer {
             Some(PREMULTIPLIED_OVER),
             wgpu::PrimitiveTopology::TriangleStrip,
         );
-        let hatch_pipeline = pipeline(
-            device,
+        let hatch_pipeline = own_pipeline(
             "hatch",
             include_str!("shaders/hatch.wgsl"),
             &hatch_bgl,
@@ -2045,8 +2091,7 @@ impl Renderer {
             label: Some("grid"),
             entries: &[uniform_entry(0, frag, false, size_of::<GridParams>() as u64)],
         });
-        let grid_pipeline = pipeline(
-            device,
+        let grid_pipeline = own_pipeline(
             "grid",
             include_str!("shaders/grid.wgsl"),
             &grid_bgl,
@@ -2128,6 +2173,7 @@ impl Renderer {
             nested_params: params_buffer(device, params_capacity),
             nested_capacity: params_capacity,
             effects: effects::EffectPasses::new(device),
+            shaders: made,
             composed: None,
             layers: HashMap::new(),
             renders: 0,
@@ -3080,6 +3126,17 @@ impl Renderer {
     /// How many texture writes the last render sent (each run of changed tiles along a row is one).
     pub fn writes(&self) -> usize {
         self.writes
+    }
+
+    /// The shader modules and pipelines it has made since it was: the canvas's as it is made, the
+    /// effects' each as it is first drawn (see [`Renderer::ready_effects`]).
+    pub fn shaders_made(&self) -> ShadersMade {
+        self.shaders + self.effects.made()
+    }
+
+    /// Makes every effect's pipeline now, as the first effect drawn would.
+    pub fn ready_effects(&mut self, device: &wgpu::Device) {
+        self.effects.ready_all(device);
     }
 
     /// How many layer textures have been made since the renderer was.

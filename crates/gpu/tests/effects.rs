@@ -13,7 +13,9 @@ use tooncraft_engine::project::{DrawingLayer, Id, Project};
 use tooncraft_engine::raster::Raster;
 use tooncraft_engine::symbol::SymbolPictures;
 use tooncraft_engine::transform::Transform;
-use tooncraft_gpu::{Frame, FrameLayer, Gpu, Renderer, wgpu};
+use tooncraft_gpu::{Frame, FrameLayer, Gpu, Renderer, ShadersMade, wgpu};
+
+mod opengl_thread;
 
 fn gpu() -> Option<Gpu> {
     match Gpu::headless() {
@@ -136,6 +138,18 @@ fn composite_at(gpu: &Gpu, p: &Project, on_gpu: bool, cap: u32) -> (Vec<u8>, usi
 /// As [`composite_at`], with how long the render took (from the renderer made to the canvas read
 /// back).
 fn composite_timed(gpu: &Gpu, p: &Project, on_gpu: bool, cap: u32) -> (Vec<u8>, usize, std::time::Duration) {
+    let (shown, carried, took, _) = composite_with(gpu, p, (on_gpu, cap), false);
+    (shown, carried, took)
+}
+
+/// As [`composite_timed`], every effect's pipeline made before the render when `ahead`, with the
+/// shader modules and pipelines the renderer made.
+fn composite_with(
+    gpu: &Gpu,
+    p: &Project,
+    (on_gpu, cap): (bool, u32),
+    ahead: bool,
+) -> (Vec<u8>, usize, std::time::Duration, ShadersMade) {
     let mut p = p.clone();
     let mut pictures = SymbolPictures::of(&p.file).with_gpu(on_gpu);
     p.show_symbols(0, None, 1, &mut pictures);
@@ -175,6 +189,9 @@ fn composite_timed(gpu: &Gpu, p: &Project, on_gpu: bool, cap: u32) -> (Vec<u8>, 
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut r = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    if ahead {
+        r.ready_effects(&gpu.device);
+    }
     let started = std::time::Instant::now();
     let commands = r.render(&gpu.device, &gpu.queue, &frame, &view, (w, h), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [0.0; 4]);
     gpu.queue.submit([commands]);
@@ -187,7 +204,7 @@ fn composite_timed(gpu: &Gpu, p: &Project, on_gpu: bool, cap: u32) -> (Vec<u8>, 
             assert!(l.pixels.is_undrawn(), "its frame was drawn on the processor");
         }
     }
-    (shown, carried, took)
+    (shown, carried, took, r.shaders_made())
 }
 
 /// The largest difference of any channel between `a` and `b`, and how many channels differ.
@@ -468,6 +485,72 @@ fn effects_on_a_symbol_past_its_canvas_on_the_gpu_are_the_processors() {
     }
 }
 
+/// The shader modules and pipelines a new renderer makes for the canvas: no effect's.
+const CANVAS_SHADERS: ShadersMade = ShadersMade { modules: 6, pipelines: 9 };
+
+/// The effects' shader module and their twelve passes' pipelines.
+const EFFECT_SHADERS: ShadersMade = ShadersMade { modules: 1, pipelines: 12 };
+
+/// Each effect's pipeline is made as it is first drawn (the effects' module with the first): a
+/// canvas showing no effect makes none, and the first effects a new renderer draws show what they
+/// show with every pipeline made ahead, byte for byte: run in place, made smaller first (a bend
+/// too), and over a group of rows at its full size. On this machine's GPU and on OpenGL (ES) where
+/// it is to be had.
+#[test]
+fn the_effects_pipelines_made_as_first_drawn_draw_as_those_made_ahead() {
+    if let Some(gpu) = gpu() {
+        made_as_first_drawn_on(&gpu);
+    }
+    opengl_thread::on_lasting_thread(|| match Gpu::headless_on(wgpu::Backends::GL) {
+        Ok(gl) => {
+            gl.device.on_uncaptured_error(Arc::new(|e| panic!("GPU error on OpenGL: {e}")));
+            made_as_first_drawn_on(&gl);
+        }
+        Err(e) => eprintln!("skipped on OpenGL: {e}"),
+    });
+}
+
+fn made_as_first_drawn_on(gpu: &Gpu) {
+    eprintln!("on {:?}", gpu.adapter.get_info().backend);
+    let cap = render::cap(render::DEFAULT_QUALITY);
+    let none = composite_with(gpu, &one_picture_under(|_| Vec::new()), (true, cap), false).3;
+    assert_eq!(none, CANVAS_SHADERS, "no effect drawn");
+    type Chain = fn(&mut Project) -> Vec<Effect>;
+    const LEANING: [(f32, f32); 4] = [(0.05, 0.1), (-0.1, 0.02), (0.08, -0.06), (-0.03, -0.12)];
+    // (in place, or made smaller within 160 and mixed back)
+    let chains: [(&str, Chain, u32); 5] = [
+        ("adjustments", |p| vec![adjustments(p, -0.21, 0.4, 0.12, -0.3)], cap),
+        ("pixelate", |p| vec![pixelate(p, 20, (0.5, 0.5))], cap),
+        ("perspective", |p| vec![perspective(p, LEANING)], cap),
+        ("adjustments within 160", |p| vec![adjustments(p, -0.21, 0.4, 0.12, -0.3)], 160),
+        ("pixelate then warp within 160", |p| vec![pixelate(p, 9, (0.5, 0.5)), warp(p, 0.08, false)], 160),
+    ];
+    // the effects' module, and the pipelines of the passes drawn: some, not all
+    let some = |made: ShadersMade| {
+        made.modules == CANVAS_SHADERS.modules + 1
+            && made.pipelines > CANVAS_SHADERS.pipelines
+            && made.pipelines < CANVAS_SHADERS.pipelines + EFFECT_SHADERS.pipelines
+    };
+    for (name, chain, cap) in chains {
+        let p = one_picture_under(chain);
+        let (first, carried, _, made) = composite_with(gpu, &p, (true, cap), false);
+        let (ahead, _, _, all) = composite_with(gpu, &p, (true, cap), true);
+        eprintln!("{name}: {made:?} made as drawn, {all:?} made ahead");
+        assert_eq!(carried, 1, "{name}");
+        assert!(some(made), "{name}: {made:?}");
+        assert_eq!(all, CANVAS_SHADERS + EFFECT_SHADERS, "{name}");
+        assert!(first == ahead, "{name}: {} channels differ", differences(&first, &ahead).1);
+    }
+    let (p, group) = group_of_rows_under(|p| vec![pixelate(p, 16, (0.25, 1.0)), adjustments(p, 0.5, 0.3, 0.05, 0.25)]);
+    let (first, carried, made) = scene_with(gpu, &p, (true, cap), false);
+    let (ahead, _, all) = scene_with(gpu, &p, (true, cap), true);
+    eprintln!("a group of rows: {made:?} made as drawn, {all:?} made ahead");
+    assert_eq!(carried, vec![group]);
+    assert!(some(made), "a group of rows: {made:?}");
+    assert_eq!(all, CANVAS_SHADERS + EFFECT_SHADERS);
+    assert!(first == ahead, "a group of rows: {} channels differ", differences(&first, &ahead).1);
+}
+
 /// The whole scene composited at frame 1 as the canvas does (its rows and their groups, a row or
 /// a group under effects by its picture), effects shown: with `on_gpu` its symbol layers laid out
 /// for the GPU and every layer, row and group whose effects are carried shown by its frame (none
@@ -479,6 +562,13 @@ fn scene(gpu: &Gpu, p: &Project, on_gpu: bool) -> (Vec<u8>, Vec<Id>) {
 
 /// As [`scene`], the effects worked on within `cap` pixels a side.
 fn scene_at(gpu: &Gpu, p: &Project, on_gpu: bool, cap: u32) -> (Vec<u8>, Vec<Id>) {
+    let (shown, carried, _) = scene_with(gpu, p, (on_gpu, cap), false);
+    (shown, carried)
+}
+
+/// As [`scene_at`], every effect's pipeline made before the render when `ahead`, with the shader
+/// modules and pipelines the renderer made.
+fn scene_with(gpu: &Gpu, p: &Project, (on_gpu, cap): (bool, u32), ahead: bool) -> (Vec<u8>, Vec<Id>, ShadersMade) {
     use tooncraft_engine::layered::{clip_part, drawing_part, row_items};
     let mut p = p.clone();
     let mut pictures = SymbolPictures::of(&p.file).with_gpu(on_gpu);
@@ -551,6 +641,9 @@ fn scene_at(gpu: &Gpu, p: &Project, on_gpu: bool, cap: u32) -> (Vec<u8>, Vec<Id>
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut r = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    if ahead {
+        r.ready_effects(&gpu.device);
+    }
     let commands = r.render(&gpu.device, &gpu.queue, &frame, &view, (w, h), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [0.0; 4]);
     gpu.queue.submit([commands]);
     let shown = r.read_canvas(gpu).unwrap();
@@ -567,7 +660,7 @@ fn scene_at(gpu: &Gpu, p: &Project, on_gpu: bool, cap: u32) -> (Vec<u8>, Vec<Id>
             assert!(l.pixels.is_undrawn(), "a symbol's frame was drawn on the processor");
         }
     }
-    (shown, carried)
+    (shown, carried, r.shaders_made())
 }
 
 /// How `got` differs from `want`: the largest difference, how many channels differ, and how many
