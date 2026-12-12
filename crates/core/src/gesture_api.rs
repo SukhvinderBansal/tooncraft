@@ -21,6 +21,13 @@ impl Session {
         self.edit(|e| e.press_pen_button())
     }
 
+    /// Whether a tablet's pen may come as the mouse (the desktop: some systems hand a pen over as
+    /// the mouse): a mouse held still on the canvas then takes the pipette up only as Settings ›
+    /// Gestures › Long Press for Pipette (With Pencil) says, not always.
+    pub fn set_mouse_may_be_pen(&self, may: bool) {
+        self.with(|st| st.touches.mouse_may_be_pen = may);
+    }
+
     /// Seconds until a pointer held on the canvas wants [`Session::touch_tick`] (to take the
     /// pipette up, or to turn a stroke into its shape), none while none waits. While the session
     /// is held elsewhere (a frame being gathered), as the last pointer event left it.
@@ -105,5 +112,47 @@ mod tests {
         s.pointer(PointerEvent { phase: Phase::Up, time: 1000.5, ..down });
         assert_eq!(s.tool_state().tool, Tool::Brush);
         assert_eq!(super::pipette_looks().size, 110.0);
+    }
+
+    #[test]
+    fn where_the_mouse_may_be_a_pen_its_hold_follows_the_pens_pipette_setting() {
+        use crate::{Pref, SettingsControl};
+        // a press held still 0.5 s, then a move where it rests: whether the pipette is in hand
+        let held = |s: &Session, t: f64| {
+            let down = PointerEvent {
+                id: 0,
+                phase: Phase::Down,
+                kind: PointerKind::Mouse,
+                x: 150.0,
+                y: 100.0,
+                pressure: 1.0,
+                radius: 0.0,
+                tilt: 0.0,
+                orientation: 0.0,
+                time: t,
+            };
+            s.pointer(down);
+            s.pointer(PointerEvent { phase: Phase::Move, x: 151.0, time: t + 0.5, ..down });
+            let pipette = s.tool_state().tool == Tool::Pipette;
+            s.pointer(PointerEvent { phase: Phase::Up, x: 151.0, time: t + 0.6, ..down });
+            pipette
+        };
+        let pref = |s: &Session, pref: Pref, on: bool| s.settings_toggle(SettingsControl::Pref { pref }, on);
+        let s = Session::with_canvas(200, 100, 12);
+        s.set_viewport(300.0, 200.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+        // a mouse that is only ever one: always
+        assert!(held(&s, 10.0));
+        // the desktop's: not with the settings as they come, nor with every pipette setting off
+        s.set_mouse_may_be_pen(true);
+        assert!(!held(&s, 20.0));
+        pref(&s, Pref::PipetteFinger, false);
+        pref(&s, Pref::PipetteInFill, true);
+        assert!(!held(&s, 30.0));
+        // with the pen's setting on, it does; off again, it doesn't
+        pref(&s, Pref::PipettePencil, true);
+        assert!(held(&s, 40.0));
+        pref(&s, Pref::PipettePencil, false);
+        assert!(!held(&s, 50.0));
+        assert_eq!(s.tool_state().tool, Tool::Brush);
     }
 }

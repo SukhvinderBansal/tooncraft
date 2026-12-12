@@ -607,6 +607,9 @@ impl ApplicationHandler for App {
         pen::watch(&window, self.wake.clone());
         let library = ProjectLibrary::new(projects_folder().to_string_lossy().into_owned());
         let session = Session::new();
+        // a tablet's pen may come as the mouse (macOS and X11 hand it over so, as does Windows
+        // with its driver's WinTab unread): the mouse's hold follows the pen's pipette setting
+        session.set_mouse_may_be_pen(true);
         session.set_brush_folder(brushes_folder().to_string_lossy().into_owned());
         session.set_palette_folder(palettes_folder().to_string_lossy().into_owned());
         // the undo history's oldest pictures, moved out of memory past its share

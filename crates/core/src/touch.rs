@@ -59,8 +59,9 @@ pub struct GestureSettings {
     pub pinch_to_refocus: bool,
     pub two_finger_tap_undo: bool,
     pub three_finger_tap_redo: bool,
-    /// A finger, or the pen, held still takes the pipette up (a mouse always does); in the fill
-    /// tool only with `pipette_in_fill` too.
+    /// A finger, or the pen, held still takes the pipette up (a mouse always does, unless it may
+    /// be a tablet's pen: see [`Touches::mouse_may_be_pen`]); in the fill tool only with
+    /// `pipette_in_fill` too.
     pub pipette_finger: bool,
     pub pipette_pen: bool,
     pub pipette_in_fill: bool,
@@ -178,6 +179,11 @@ pub struct Touches {
     pub settings: GestureSettings,
     /// The pen's pressure curve (Settings › Tools), none for the pressure as it comes.
     pub curve: Option<crate::settings::Curve>,
+    /// The mouse may be a tablet's pen (the desktop: where the system hands a pen over as the
+    /// mouse, as macOS and X11 do, or the app can't read its tablet): a mouse held still then
+    /// takes the pipette up only as the pen's setting says, so a pen resting at a stroke's start
+    /// never does with it off.
+    pub mouse_may_be_pen: bool,
     hold: Option<Hold>,
     /// A page flip under way.
     flip: Option<Flip>,
@@ -300,7 +306,7 @@ impl Touches {
         let on = match h.kind {
             PointerKind::Touch => s.pipette_finger,
             PointerKind::Pen => s.pipette_pen,
-            PointerKind::Mouse => true,
+            PointerKind::Mouse => !self.mouse_may_be_pen || s.pipette_pen,
         };
         if !on || (e.tool() == Tool::Fill && !s.pipette_in_fill) || !e.long_press_allowed() {
             return false;
@@ -1083,6 +1089,77 @@ mod tests {
         e.tap_tool(Tool::Pipette);
         touch(&mut t, &mut e, 1, Phase::Down, 150.0, 100.0, 0.0);
         assert!(!t.tick(&mut e, 0.5));
+    }
+
+    #[test]
+    fn a_mouse_that_may_be_a_tablets_pen_takes_the_pipette_up_only_as_the_pens_setting_says() {
+        // (a pen display's pen the system hands over as the mouse: resting at a stroke's start it
+        // took the pipette up whatever the settings said, #85)
+        // its time come by the clock, or by a move where it rests (the same either way)
+        let held = |settings: GestureSettings, may_be_pen: bool, tool: Tool| {
+            let by = |clock: bool| {
+                let (mut e, mut t) = (editor(), Touches::default());
+                (t.settings, t.mouse_may_be_pen) = (settings, may_be_pen);
+                e.tap_tool(tool);
+                t.handle(&mut e, ev(1, Phase::Down, PointerKind::Mouse, 150.0, 100.0, 0.0));
+                if clock {
+                    t.tick(&mut e, 0.4) && e.tool() == Tool::Pipette
+                } else {
+                    t.handle(&mut e, ev(1, Phase::Move, PointerKind::Mouse, 151.0, 100.0, 0.9));
+                    e.tool() == Tool::Pipette
+                }
+            };
+            let (clock, moved) = (by(true), by(false));
+            assert_eq!(clock, moved, "{tool:?}: the clock's and a move's say");
+            clock
+        };
+        let d = GestureSettings::default();
+        let off = GestureSettings { pipette_finger: false, pipette_pen: false, pipette_in_fill: false, ..d };
+        let pen_on = GestureSettings { pipette_pen: true, ..d };
+        // with the pen's setting off (by default, or with everything off) never
+        for tool in [Tool::Brush, Tool::Eraser, Tool::Smudge, Tool::Selection, Tool::Fill, Tool::Pointer] {
+            assert!(!held(d, true, tool), "{tool:?}, the settings as they come");
+            assert!(!held(off, true, tool), "{tool:?}, every pipette setting off");
+            assert!(!held(GestureSettings { pipette_in_fill: true, ..d }, true, tool), "{tool:?}, in the fill tool on");
+        }
+        // with it on, as a pen's hold: in the fill tool only with that setting too
+        assert!(held(pen_on, true, Tool::Brush));
+        assert!(held(pen_on, true, Tool::Eraser));
+        assert!(!held(pen_on, true, Tool::Fill));
+        assert!(held(GestureSettings { pipette_in_fill: true, ..pen_on }, true, Tool::Fill));
+        // the finger's setting is the finger's alone
+        assert!(!held(GestureSettings { pipette_finger: true, pipette_pen: false, ..d }, true, Tool::Brush));
+        // a mouse that is only ever a mouse: always, as before
+        assert!(held(off, false, Tool::Brush));
+        assert!(held(d, false, Tool::Brush));
+    }
+
+    #[test]
+    fn a_pen_resting_at_a_strokes_start_draws_the_stroke_whole_with_its_pipette_setting_off() {
+        // the pen as a pen, and as the mouse it may come as; held still a second, then drawn on
+        let d = GestureSettings::default();
+        let off = GestureSettings { pipette_finger: false, pipette_pen: false, pipette_in_fill: false, ..d };
+        for kind in [PointerKind::Pen, PointerKind::Mouse] {
+            for settings in [d, off] {
+                let (mut e, mut t) = (editor(), Touches::default());
+                (t.settings, t.mouse_may_be_pen) = (settings, true);
+                let colour = e.colour().rgb_hex();
+                t.handle(&mut e, ev(1, Phase::Down, kind, 100.0, 100.0, 0.0));
+                t.handle(&mut e, ev(1, Phase::Move, kind, 101.0, 100.0, 0.5));
+                assert!(!t.tick(&mut e, 1.0) && t.due().is_none(), "{kind:?}: no hold waits");
+                for (i, x) in [110.0, 130.0, 150.0, 170.0, 190.0].into_iter().enumerate() {
+                    t.handle(&mut e, ev(1, Phase::Move, kind, x, 100.0, 1.1 + 0.05 * i as f64));
+                }
+                t.handle(&mut e, ev(1, Phase::Up, kind, 190.0, 100.0, 1.4));
+                assert_eq!((e.tool(), e.colour().rgb_hex()), (Tool::Brush, colour), "{kind:?}: no pipette");
+                assert!(e.pipette_loupe().is_none());
+                // where it rested, and all the way along
+                for x in [100.0, 130.0, 160.0, 190.0] {
+                    assert!(ink_at(&e, x, 100.0) > 0, "{kind:?}: ink at {x}");
+                }
+                assert!(e.can_undo());
+            }
+        }
     }
 
     #[test]
