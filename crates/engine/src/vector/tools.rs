@@ -295,9 +295,35 @@ fn clean(outlines: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
     boolean::outlines(&boolean::union(outlines, FillRule::EvenOdd))
 }
 
+/// A run of a line this long or shorter (pixels) is a dot: a tap of the pen, or a hair of a line a
+/// cut left at its very end. A clip finds no piece of line in it to cut (its pieces have no
+/// length), so a cut takes a dot whole where it covers it, and leaves none.
+const DOT: f32 = 0.01;
+
+/// The length of a run of straight pieces.
+fn run_length(run: &[Vec2]) -> f32 {
+    run.windows(2).map(|w| if let [a, b] = w { a.distance(*b) } else { 0.0 }).sum()
+}
+
+/// Whether `at` lies inside the closed outlines by the non-zero rule.
+fn non_zero_inside(outlines: &[Vec<Vec2>], at: Vec2) -> bool {
+    let mut winding = 0i32;
+    for o in outlines {
+        let n = o.len();
+        for i in 0..n {
+            let (Some(&a), Some(&b)) = (o.get(i), o.get((i + 1) % n)) else { continue };
+            if (a.y > at.y) != (b.y > at.y) && a.x + (at.y - a.y) / (b.y - a.y) * (b.x - a.x) > at.x {
+                winding += if b.y > a.y { 1 } else { -1 };
+            }
+        }
+    }
+    winding != 0
+}
+
 /// Cuts the area `cut` (outlines filled by non-zero) out of the layer: filled shapes lose it, lines
-/// are cut where they cross it (the pieces outside keep their width), and shapes left with nothing
-/// go; what is left fitted with curves again within `tolerance`. Returns whether anything changed.
+/// are cut where they cross it (the pieces outside keep their width; a dot goes whole when the cut
+/// covers it, and no dot is left), and shapes left with nothing go; what the cut crossed fitted
+/// with curves again within `tolerance`, the rest kept as it was. Returns whether anything changed.
 pub fn erase(art: &mut VectorArt, cut: &[Vec<Vec2>], tolerance: f32) -> bool {
     let reach = scan::bounds(cut);
     if reach.is_empty() {
@@ -312,35 +338,55 @@ pub fn erase(art: &mut VectorArt, cut: &[Vec<Vec2>], tolerance: f32) -> bool {
         }
         let lines = shape.has_stroke() && shape.subpaths.iter().all(|s| !s.closed);
         if lines || !shape.has_fill() {
-            let runs: Vec<Vec<[f32; 2]>> = shape
-                .subpaths
-                .iter()
-                .map(|s| {
-                    let mut pts = s.flatten(crate::vector::path::FLATNESS);
-                    if s.closed
-                        && let Some(&f) = pts.first()
-                    {
-                        pts.push(f);
-                    }
-                    pts.iter().map(|p| [p.x, p.y]).collect()
-                })
-                .collect();
             let area: Vec<Vec<[f32; 2]>> = cut.iter().map(|c| c.iter().map(|p| [p.x, p.y]).collect()).collect();
-            let inside = runs.clip_by(&area, Rule::NonZero, ClipRule { invert: false, boundary_included: false });
-            if inside.iter().all(|r| r.len() < 2) {
+            let mut cut_here = false;
+            let mut left = Vec::with_capacity(shape.subpaths.len());
+            for s in std::mem::take(&mut shape.subpaths) {
+                let mut pts = s.flatten(crate::vector::path::FLATNESS);
+                if s.closed
+                    && let Some(&f) = pts.first()
+                {
+                    pts.push(f);
+                }
+                if run_length(&pts) <= DOT {
+                    // a dot: the clip sees nothing of it, so it goes whole where the cut covers it
+                    if pts.first().is_some_and(|p| non_zero_inside(cut, *p)) {
+                        cut_here = true;
+                    } else {
+                        left.push(s);
+                    }
+                    continue;
+                }
+                // (a run wholly to one side of the cut is left as it is, unclipped)
+                let (x0, y0, x1, y1) = (reach.x0 as f32, reach.y0 as f32, reach.x1 as f32, reach.y1 as f32);
+                if pts.iter().all(|p| p.x < x0)
+                    || pts.iter().all(|p| p.x > x1)
+                    || pts.iter().all(|p| p.y < y0)
+                    || pts.iter().all(|p| p.y > y1)
+                {
+                    left.push(s);
+                    continue;
+                }
+                let run = [pts.iter().map(|p| [p.x, p.y]).collect::<Vec<[f32; 2]>>()];
+                let inside = run.clip_by(&area, Rule::NonZero, ClipRule { invert: false, boundary_included: false });
+                if inside.iter().all(|r| r.len() < 2) {
+                    left.push(s);
+                    continue;
+                }
+                cut_here = true;
+                let outside = run.clip_by(&area, Rule::NonZero, ClipRule { invert: true, boundary_included: true });
+                left.extend(outside.into_iter().filter_map(|r| {
+                    let run: Vec<Vec2> = r.iter().map(|[x, y]| Vec2::new(*x, *y)).collect();
+                    // (a hair past the cut's edge left no dot)
+                    (run_length(&run) > DOT).then(|| Subpath { points: refit_line(&run, tolerance), closed: false })
+                }));
+            }
+            shape.subpaths = left;
+            if !cut_here {
                 kept.push(shape);
                 continue;
             }
-            let outside = runs.clip_by(&area, Rule::NonZero, ClipRule { invert: true, boundary_included: true });
             changed = true;
-            shape.subpaths = outside
-                .into_iter()
-                .filter(|r| r.len() >= 2)
-                .map(|r| {
-                    let run: Vec<Vec2> = r.iter().map(|[x, y]| Vec2::new(*x, *y)).collect();
-                    Subpath { points: refit_line(&run, tolerance), closed: false }
-                })
-                .collect();
         } else {
             let fill = shape.fill_outlines();
             if boolean::intersection(&clean(&fill), cut).is_empty() {
@@ -732,5 +778,110 @@ mod tests {
             .filter(|&(x, y)| before.pixel(x, y)[3].abs_diff(after.pixel(x, y)[3]) > 64)
             .count();
         assert!(moved <= 32, "{moved} pixels of the first stroke's far end moved");
+    }
+
+    /// A tester's video: dots left where vector lines were erased, which the eraser never took
+    /// after. A line with no length (as a tap of the pen leaves, or a cut at a line's very end)
+    /// gave the clip no piece to cut. Such a dot goes when a cut covers it, and one beside the cut
+    /// stays as it was (a cut across another piece of its line dropped it).
+    #[test]
+    fn the_eraser_takes_a_dot_it_covers_and_keeps_one_beside_it() {
+        let line = |pts: &[Vec2]| VectorShape::stroked(pts, Rgba::BLACK, 8.0, LineCap::Round, LineJoin::Round);
+        let at = Vec2::new(1500.25, 900.75);
+        let hair = Vec2::new(1.0e-4, 0.0);
+        let dots = [vec![at], vec![at, at], vec![at, at, at], vec![at, at + hair]];
+        for (k, dot) in dots.iter().enumerate() {
+            for (beside, gone) in [(0.0, true), (30.0, false)] {
+                let pts: Vec<Vec2> = dot.iter().map(|p| *p + Vec2::new(beside, 0.0)).collect();
+                // with a line of the same shape off to the side, which the cut crosses
+                let mut shape = line(&pts);
+                shape.subpaths.push(Subpath {
+                    points: vec![PathPoint::corner(1480.0, 880.0), PathPoint::corner(1520.0, 880.0)],
+                    closed: false,
+                });
+                let mut art = VectorArt { shapes: vec![shape, line(&pts)] };
+                let cut = disc(at, 24.0);
+                let before = art.clone();
+                assert!(erase(&mut art, &[cut], 0.2), "dot {k}, {beside} px aside");
+                let dots_left = art
+                    .shapes
+                    .iter()
+                    .flat_map(|s| &s.subpaths)
+                    .filter(|s| s.points.iter().all(|p| p.at.distance(pts[0]) < 0.01))
+                    .count();
+                if gone {
+                    assert_eq!(dots_left, 0, "dot {k}: still there after a cut over it: {:?}", art.shapes);
+                    assert_eq!(art.shapes.len(), 1, "dot {k}: the dot alone goes");
+                } else {
+                    assert_eq!(dots_left, 2, "dot {k}, {beside} px aside: {:?}", art.shapes);
+                    assert_eq!(art.shapes[1], before.shapes[1], "dot {k}, {beside} px aside: as it was");
+                    assert_eq!(art.shapes[0].subpaths[0], before.shapes[0].subpaths[0], "dot {k}: as it was");
+                }
+            }
+        }
+    }
+
+    /// A line ending a hair (1 to 30 thousandths of a pixel) past a cut's edge, at all sorts of
+    /// places: what the cut leaves there has length, else nothing is left there (a dot of the
+    /// line's width showed where it was cut).
+    #[test]
+    fn a_cut_leaves_no_dot_at_a_line_end_a_hair_past_it() {
+        let line = |pts: &[Vec2]| VectorShape::stroked(pts, Rgba::BLACK, 8.0, LineCap::Round, LineJoin::Round);
+        let mut dots = Vec::new();
+        for i in 0..200 {
+            let edge = 300.0 + i as f32 * 7.37;
+            let past = 1.0e-3 * (1 + i % 30) as f32;
+            let y = 200.0 + i as f32 * 3.1;
+            let mut art = VectorArt { shapes: vec![line(&[Vec2::new(edge - 60.0, y), Vec2::new(edge + past, y)])] };
+            let cut = vec![
+                Vec2::new(edge - 40.0, y - 20.0),
+                Vec2::new(edge, y - 20.0),
+                Vec2::new(edge, y + 20.0),
+                Vec2::new(edge - 40.0, y + 20.0),
+            ];
+            assert!(erase(&mut art, &[cut], 0.2));
+            for s in art.shapes.iter().flat_map(|s| &s.subpaths) {
+                let length: f32 =
+                    s.flatten(crate::vector::path::FLATNESS).windows(2).map(|w| w[0].distance(w[1])).sum();
+                if length <= DOT {
+                    dots.push((edge, past, length));
+                }
+            }
+        }
+        assert!(dots.is_empty(), "{} dots left at a cut's edge: {:?}", dots.len(), &dots[..dots.len().min(5)]);
+    }
+
+    /// The eraser on a line already cut into many pieces (each piece now clipped on its own, those
+    /// away from the cut not at all): how long one cut takes, a debug build's numbers printed.
+    #[test]
+    fn a_cut_across_a_line_of_many_pieces_is_quick() {
+        // a zigzag line cut into 400 pieces, across a 400 x 400 area
+        let mut shape = VectorShape::stroked(&[], Rgba::BLACK, 6.0, LineCap::Round, LineJoin::Round);
+        shape.subpaths = (0..400)
+            .map(|i| {
+                let (x, y) = (100.0 + (i % 20) as f32 * 20.0, 100.0 + (i / 20) as f32 * 20.0);
+                let pts: Vec<PathPoint> =
+                    (0..8).map(|k| PathPoint::corner(x + k as f32 * 2.0, y + (k % 2) as f32 * 3.0)).collect();
+                Subpath { points: pts, closed: false }
+            })
+            .collect();
+        // an eraser stroke's outline across the middle, traced as the eraser's is
+        let mut stamp = Raster::new(600, 600);
+        let path = [Vec2::new(80.0, 290.0), Vec2::new(300.0, 330.0), Vec2::new(520.0, 280.0)];
+        VectorShape::stroked(&path, Rgba::BLACK, 50.0, LineCap::Round, LineJoin::Round).draw(&mut stamp);
+        let tol = outline_tolerance(0.05);
+        let cut: Vec<Vec<Vec2>> =
+            trace(&stamp, TRACE_THRESHOLD).iter().map(|c| simplify_closed(c, tol)).filter(|c| c.len() >= 3).collect();
+        let start = std::time::Instant::now();
+        let mut left = 0;
+        for _ in 0..10 {
+            let mut art = VectorArt { shapes: vec![shape.clone()] };
+            assert!(erase(&mut art, &cut, tol));
+            left = art.shapes[0].subpaths.len();
+        }
+        let each = start.elapsed().as_secs_f64() * 100.0;
+        eprintln!("a cut across a line of 400 pieces: {each:.2} ms each, {left} pieces left");
+        assert!((300..400).contains(&left), "{left} pieces left");
+        assert!(each < 250.0, "{each:.2} ms a cut");
     }
 }

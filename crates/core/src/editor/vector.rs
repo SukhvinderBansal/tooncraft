@@ -463,6 +463,10 @@ mod ends_tests;
 mod line_tests;
 
 #[cfg(test)]
+#[path = "vector_erase_tests.rs"]
+mod erase_tests;
+
+#[cfg(test)]
 mod tests {
     use tooncraft_engine::brush::BrushMode;
     use tooncraft_engine::colour::Rgba;
