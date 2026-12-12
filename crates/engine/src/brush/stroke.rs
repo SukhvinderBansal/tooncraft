@@ -161,6 +161,10 @@ pub struct Dab {
     /// its shape covers by more than 1 less the first (0..1) takes it fully, one it covers by no
     /// more than the second's share (0..1) less than that not at all, one between as it is.
     pub threshold: [f32; 2],
+    /// Laid behind the layer as it was before the stroke (an outside engine's dab): where it lays,
+    /// it lays as any dab over what the stroke has laid, but in the colour of that earlier picture
+    /// laid over its own (see [`Dab::behind_colour`]), so it shows only as far as that was clear.
+    pub behind: bool,
 }
 
 impl Dab {
@@ -185,7 +189,22 @@ impl Dab {
             tip: 0,
             flip: [false; 2],
             threshold: [0.0; 2],
+            behind: false,
         }
+    }
+
+    /// The colour it lays (straight, 0..1) where the layer before the stroke held `before`
+    /// (premultiplied RGBA bytes), if it is laid behind: that picture over its own `colour`, so that
+    /// laid where the stroke has laid nothing it is as if it went under it; none if it isn't.
+    pub fn behind_colour(&self, colour: [f32; 3], before: [u8; 4]) -> Option<[f32; 3]> {
+        self.behind.then(|| {
+            let k = f32::from(before[3]) / 255.0;
+            let mut out = colour;
+            for (o, b) in out.iter_mut().zip(before) {
+                *o = (f32::from(b) / 255.0 + *o * (1.0 - k)).clamp(0.0, 1.0);
+            }
+            out
+        })
     }
 
     /// Its shape's coverage `c` (0..1) made hard by its threshold (see [`Dab::threshold`]); none
@@ -901,6 +920,7 @@ impl StrokeBuilder {
             tip: 0,
             flip: [false; 2],
             threshold: [0.0; 2],
+            behind: false,
         }
     }
 

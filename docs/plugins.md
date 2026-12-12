@@ -564,7 +564,13 @@ the Craft apps' plugin host gives (`<prefix>_brush_in`, `_out`, `_import`, `_loa
   anti-aliasing off draws: with a threshold over 0 (at most 1), each pixel its tip covers by more
   than 1 less the threshold paints fully, each it covers by no more than the next word's share
   (0 to 1) less than that not at all, and those between as they are (a threshold of a half and a
-  share of 0: whole pixels, the ones covered more than half). A start, a batch of samples or an end may take 40 million steps, a
+  share of 0: whole pixels, the ones covered more than half). A dab with flag 131072 (not with 16)
+  is laid behind the layer as it was before the stroke began: it lays as any dab does, over what
+  the stroke has laid so far, but its colour at each pixel is that earlier picture laid over its
+  own (premultiplied: the earlier paint, plus its colour times how clear that paint was), so where
+  the stroke had laid nothing yet it ends as if it went under the earlier paint, showing only as
+  far as that was clear, and where it lands on the stroke's own paint, that earlier picture comes
+  back over it as far as the dab covers. A start, a batch of samples or an end may take 40 million steps, a
   quarter of a second; a copy that runs over, traps or answers nonsense turns its plugin off. The
   brush's preview in the library is a stroke the engine draws.
 - **Studio.** `studio` names one of its actions: `brush.data` hands it the current brush's data (in

@@ -627,7 +627,7 @@ impl StrokePaint {
         let base = [self.colour.r, self.colour.g, self.colour.b];
         // stamps of their own colour where the brush's settings vary none (a brush engine's, a
         // picture tip's colours) keep it beside the mask from the first of them on
-        if self.colours.is_none() && dabs.iter().any(|d| d.colour.is_some()) {
+        if self.colours.is_none() && dabs.iter().any(|d| d.colour.is_some() || d.behind) {
             self.colours = Some(vec![None; self.grid.len()]);
             self.over = true;
         }
@@ -731,10 +731,10 @@ impl StrokePaint {
                     let open = open_tiles(&tiles, &ready);
                     match lay_on_gpu(tiles, &ready, &self.look, stamper.as_ref(), &open) {
                         Ok((laid, warming)) => (laid, true, warming),
-                        Err(tiles) => (lay_tiles(tiles, &ready, false, false), false, false),
+                        Err(tiles) => (lay_tiles(tiles, &ready, &self.before, false, false), false, false),
                     }
                 } else {
-                    (lay_tiles(tiles, &ready, false, false), false, false)
+                    (lay_tiles(tiles, &ready, &self.before, false, false), false, false)
                 };
                 // (a batch the GPU warmed up on says nothing of its time: it is tried again)
                 if !warming {
@@ -744,7 +744,7 @@ impl StrokePaint {
                 laid_on_gpu = on_gpu;
                 tiles
             }
-            None => lay_tiles(tiles, &ready, self.every_pixel, self.alone),
+            None => lay_tiles(tiles, &ready, &self.before, self.every_pixel, self.alone),
         };
         stamps_took(laid_on_gpu, laying.elapsed());
         let mut changed = IRect::EMPTY;
@@ -1320,19 +1320,25 @@ pub(crate) fn each_shared(count: usize, threads: usize, job: impl Fn(usize) + Sy
 
 /// Lays each tile's stamps (see [`TileWork`]), the tiles shared among threads when there are enough
 /// pixels to make it worth starting them (never when `alone`); the tiles come back in their order.
-fn lay_tiles(mut tiles: Vec<TileWork>, ready: &[Ready], every_pixel: bool, alone: bool) -> Vec<TileWork> {
+fn lay_tiles(
+    mut tiles: Vec<TileWork>,
+    ready: &[Ready],
+    before: &Raster,
+    every_pixel: bool,
+    alone: bool,
+) -> Vec<TileWork> {
     let pixels: usize = tiles.iter().map(|t| t.reach(ready)).sum();
     let threads = sharing(tiles.len(), !alone && pixels >= SHARED_FROM);
     if threads <= 1 {
         for t in &mut tiles {
-            lay_tile(t, ready, every_pixel);
+            lay_tile(t, ready, before, every_pixel);
         }
         return tiles;
     }
     let slots: Vec<std::sync::Mutex<&mut TileWork>> = tiles.iter_mut().map(std::sync::Mutex::new).collect();
     each_shared(slots.len(), threads, |k| {
         if let Some(Ok(mut t)) = slots.get(k).map(|s| s.lock()) {
-            lay_tile(&mut t, ready, every_pixel);
+            lay_tile(&mut t, ready, before, every_pixel);
         }
     });
     drop(slots);
@@ -1341,8 +1347,9 @@ fn lay_tiles(mut tiles: Vec<TileWork>, ready: &[Ready], every_pixel: bool, alone
 
 /// Lays `tile`'s stamps on its masks, in their order: each pixel takes a stamp's flow toward the
 /// stamp's cap (pixels at the cap already, and those past a stamp's turned square, are left, unless
-/// `every_pixel`), its colour where the stroke keeps colours.
-fn lay_tile(tile: &mut TileWork, ready: &[Ready], every_pixel: bool) {
+/// `every_pixel`), its colour where the stroke keeps colours (one laid behind, `before`, the
+/// layer's picture before the stroke, over it).
+fn lay_tile(tile: &mut TileWork, ready: &[Ready], before: &Raster, every_pixel: bool) {
     let (ox, oy) = tile.origin;
     let rect = IRect::new(ox, oy, ox + TILE as i32, oy + TILE as i32);
     for &k in &tile.stamps {
@@ -1400,6 +1407,7 @@ fn lay_tile(tile: &mut TileWork, ready: &[Ready], every_pixel: bool) {
                 if let Some(cs) = colours.as_mut().and_then(|t| t.get_mut(i)) {
                     let k = if r.over { add.min(cap.max(was)) / m.max(1e-6) } else { (*m - was) / m.max(1e-6) };
                     let k = k.min(1.0);
+                    let colour = dab.behind_colour(colour, before.pixel_at(x, y)).unwrap_or(colour);
                     for (o, n) in cs.iter_mut().zip(colour) {
                         *o += (n - *o) * k;
                     }
@@ -2718,6 +2726,54 @@ mod tests {
         // the whole threshold: anything covered paints fully; a soft share not a number is none
         assert_eq!(Dab { threshold: [1.0, 0.0], ..dab(0.0, 0.0, 1.0) }.made_hard(0.01), Some(1.0));
         assert_eq!(Dab { threshold: [0.5, f32::NAN], ..dab(0.0, 0.0, 1.0) }.made_hard(0.4), Some(0.0));
+    }
+
+    /// A brush engine's dab laid behind: where the layer before the stroke was opaque it leaves it
+    /// as it was, where that was clear it lays its own colour, where that was half clear the earlier
+    /// paint over its colour (premultiplied: the earlier half plus half its colour, whole); a dab
+    /// not behind covers all three. In one stroke it still lays over the stroke's own paint where
+    /// the earlier picture was clear, and brings that picture back over it where it was opaque; a
+    /// plain dab after it lays over it as over any.
+    #[test]
+    fn a_dab_laid_behind_goes_under_the_paint_before_the_stroke() {
+        // red, opaque up to x 25 and half clear to x 30, clear past it
+        let mut layer = Raster::new(60, 60);
+        let row: Vec<u8> = (0..60)
+            .flat_map(|x| match x {
+                0..25 => [255, 0, 0, 255],
+                25..30 => [128, 0, 0, 128],
+                _ => [0; 4],
+            })
+            .collect();
+        layer.paste(0, 0, 60, 60, &row.repeat(60));
+        let (blue, green) = (Rgba::new(0.0, 0.0, 1.0, 1.0), Rgba::new(0.0, 1.0, 0.0, 1.0));
+        // a hard round of radius 14 at the middle, in its own colour
+        let at = |colour: Rgba, behind: bool| Dab {
+            colour: Some(colour),
+            behind,
+            threshold: [1.0, 0.0],
+            ..dab(30.0, 30.0, 14.0)
+        };
+        let laid = |dabs: &[Dab]| {
+            let mut s = StrokePaint::round(&layer, Rgba::BLACK, 1.0, PaintMode::Paint);
+            let mut out = layer.clone();
+            for d in dabs {
+                let r = s.add_dabs(std::slice::from_ref(d));
+                s.apply(&mut out, r);
+            }
+            [22, 27, 36].map(|x| out.pixel(x, 30))
+        };
+        let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(&p, q)| p.abs_diff(q) <= 2);
+        let check = |got: [[u8; 4]; 3], want: [[u8; 4]; 3], what: &str| {
+            assert!(got.iter().zip(want).all(|(&g, w)| near(g, w)), "{what}: {got:?}, not {want:?}");
+        };
+        let (red, half, b, g) = ([255, 0, 0, 255], [128, 0, 127, 255], [0, 0, 255, 255], [0, 255, 0, 255]);
+        check(laid(&[at(blue, true)]), [red, half, b], "behind");
+        check(laid(&[at(blue, false)]), [b, b, b], "not behind");
+        check(laid(&[at(green, false), at(blue, true)]), [red, half, b], "behind over the stroke's own");
+        check(laid(&[at(blue, true), at(green, false)]), [g, g, g], "a plain dab over one behind");
+        // none says so: the colour it lays is its own
+        assert_eq!(dab(0.0, 0.0, 1.0).behind_colour([0.2, 0.4, 0.6], [255, 0, 0, 255]), None);
     }
 
     #[test]

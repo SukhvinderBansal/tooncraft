@@ -1053,6 +1053,8 @@ fn dab_of(d: &door::Dab, f: &Fitted, smudges: bool) -> Option<Dab> {
     let threshold = d.float(16);
     dab.threshold =
         if threshold.is_finite() && threshold > 0.0 { [threshold.min(1.0), unit(d.float(17), 0.0)] } else { [0.0; 2] };
+    // laid behind the layer as it was before the stroke, if it says (a dab that moves paint can't)
+    dab.behind = flags & flag::BEHIND != 0 && flags & flag::MOVES_PAINT == 0;
     Some(dab)
 }
 

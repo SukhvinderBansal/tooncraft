@@ -167,6 +167,9 @@ pub mod flag {
     pub const SEE_THROUGH: u32 = 32768;
     /// Into its layer's store: its tip's grey goes over the height there, as opaque as word 20.
     pub const LAYS_HEIGHT: u32 = 65536;
+    /// Laid behind the layer as it was before the stroke (not with 16): in that earlier picture's
+    /// colour over its own, so it shows only as far as that was clear.
+    pub const BEHIND: u32 = 131072;
 }
 
 /// The blend modes a look names by number (its blend, its texture's mode below 32, its second
