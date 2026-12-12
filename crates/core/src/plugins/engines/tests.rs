@@ -883,3 +883,51 @@ fn a_qr_code_brush_comes_in_and_draws_through_the_bundled_plugin() {
     drop(plugins);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A brush whose code an app version before 14.1 wrote (one of our own, `ibis-older.png`: a fresh
+/// pen's code as 13.1 writes it, with no place for its ends' durations), in the plugin's own studio:
+/// its End duration dragged to 1.43 changes the brush and stays 1.43, there again when the studio
+/// opens again, not back at 1.00.
+#[test]
+fn an_older_qr_code_brush_keeps_the_end_duration_its_studio_slider_is_dragged_to() {
+    let dir = store("ibis-older");
+    let ibis: Vec<(&str, &[u8])> =
+        crate::plugins::bundled::BUNDLED.iter().filter(|(n, _)| *n == "ibis-brushes").copied().collect();
+    let plugins = Plugins::kept_in(Some(dir.clone()), &ibis);
+    let session = Session::with_canvas(200, 120, 24);
+    session.use_plugins(Arc::clone(&plugins));
+    assert_eq!(plugins.set_on(IBIS.into(), true), None);
+    assert!(wait_for(Duration::from_secs(60), || !plugins.engines.engines().is_empty()), "its door opened");
+    session.set_brush_folder(dir.join("library").to_string_lossy().into_owned());
+    assert!(session.import_brushes(include_bytes!("ibis-older.png").to_vec(), "older.png".into()).is_ok());
+    let binding = pick_engine_brush(&session, "Older pen");
+    let end_duration = || {
+        plugins.panel().and_then(|p| {
+            p.rows().iter().enumerate().find_map(|(i, r)| match r {
+                crate::plugins::PanelRow::Slider { label, value, .. } if label == "End duration" => Some((i, *value)),
+                _ => None,
+            })
+        })
+    };
+    // its studio opened on its first page, then its Ends page chosen
+    let ends = || {
+        let studio = session.brush_studio_action().expect("its plugin's studio");
+        assert!(plugins.run_action(studio));
+        assert!(wait_for(Duration::from_secs(20), || plugins.panel().is_some()), "the studio's panel");
+        assert!(plugins.panel_touched(0, 1.0), "its page chosen");
+        assert!(wait_for(Duration::from_secs(20), || end_duration().is_some()), "its Ends page");
+        end_duration().unwrap()
+    };
+    let (row, was) = ends();
+    assert_eq!(was, 1.0);
+    // the slider let go of at 1.43: the plugin keeps it in the brush and shows its page again
+    assert!(plugins.panel_touched(row as u32, 1.43));
+    let changed = || Binding::of(session.shared.state.lock().editor.brush()).is_some_and(|b| b.data != binding.data);
+    assert!(wait_for(Duration::from_secs(20), changed), "the brush changed");
+    plugins.close_panel();
+    let (_, now) = ends();
+    assert!((now - 1.43).abs() < 1e-3, "End duration {now} when the studio opened again");
+    plugins.close_panel();
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
