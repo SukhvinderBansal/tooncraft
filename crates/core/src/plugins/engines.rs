@@ -947,6 +947,8 @@ fn drawn_brush(brush: &BrushSettings, f: &Fitted) -> BrushSettings {
     b.shape_inverted = false;
     b.shape_flip_x = false;
     b.shape_flip_y = false;
+    // its tips read smooth: whether a stamp is hard is its engine's to say, stamp by stamp, by the
+    // dab's threshold (see [`dab_of`]), in place of the brush's anti-aliasing switch
     b.anti_aliasing = true;
     b.pixel_perfect = false;
     // what the app's own stamps vary is the engine's to say
@@ -1047,6 +1049,10 @@ fn dab_of(d: &door::Dab, f: &Fitted, smudges: bool) -> Option<Dab> {
         // what a stamp keeps of the paint it carries: as the app's own smudge at that strength
         dab.wet = 0.8 * cap.max(flow).clamp(0.0, 1.0);
     }
+    // its tip made hard, if it says (a threshold of 0 says not): a brush with anti-aliasing off
+    let threshold = d.float(16);
+    dab.threshold =
+        if threshold.is_finite() && threshold > 0.0 { [threshold.min(1.0), unit(d.float(17), 0.0)] } else { [0.0; 2] };
     Some(dab)
 }
 

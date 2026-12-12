@@ -291,7 +291,10 @@ impl Look {
             }
         };
         let c = if self.inverted { if inside { 1.0 - c } else { 0.0 } } else { c };
-        if self.anti_aliasing {
+        // made hard where its engine says, by its own threshold rather than the brush's half
+        if let Some(hard) = dab.made_hard(c) {
+            hard
+        } else if self.anti_aliasing {
             c
         } else if c >= 0.5 {
             1.0
@@ -700,11 +703,11 @@ impl StrokePaint {
         // same steps, the mask within a level), when the stroke has found it the quicker there (see
         // [`Chooser`]); the processor lays the rest (a hard-edged brush's stamps too: a pixel on its
         // threshold could fall either side), and any batch the GPU refuses
-        // (a brush engine's stroke stays here too: its stamps' own tips and flips and how they build
-        // up are the processor's alone)
+        // (a brush engine's stroke stays here too: its stamps' own tips, flips and thresholds and how
+        // they build up are the processor's alone)
         let own = self.look.tips.is_empty()
             && self.look.build == BuildUp::Capped
-            && ready.iter().all(|r| r.dab.flip == [false; 2]);
+            && ready.iter().all(|r| r.dab.flip == [false; 2] && r.dab.made_hard(0.0).is_none());
         let smooth = !self.every_pixel
             && !self.alone
             && self.look.anti_aliasing
@@ -2667,6 +2670,54 @@ mod tests {
         let soft: Vec<u32> = (30..45).filter(|&x| (10..127).contains(&rimmed.pixel(x, 30)[3])).collect();
         assert!(!soft.is_empty() && soft.iter().all(|&x| bled.pixel(x, 30)[3] == 0), "{soft:?}");
         assert_eq!(bled.pixel(30, 30)[3], 255);
+    }
+
+    /// A brush engine's dab made hard by its threshold (a half, none of what is under it kept), as
+    /// a brush with anti-aliasing off: every pixel it lays is whole or clear, the pixels it covers
+    /// by more than half whole; the same dab without one keeps its soft rim. With a soft share of a
+    /// half, the rim between a quarter and a half covered stays as it is.
+    #[test]
+    fn a_dab_made_hard_by_its_threshold_lays_whole_pixels() {
+        let layer = Raster::new(60, 60);
+        let alphas = |d: Dab| -> Vec<u8> {
+            let mut s = StrokePaint::round(&layer, Rgba::BLACK, 1.0, PaintMode::Paint);
+            let mut out = layer.clone();
+            let r = s.add_dabs(&[d]);
+            s.apply(&mut out, r);
+            (0..60_u32).flat_map(|y| (0..60_u32).map(move |x| (x, y))).map(|(x, y)| out.pixel(x, y)[3]).collect()
+        };
+        // turned and squashed, off the pixels' middles
+        let shaped = |threshold: [f32; 2]| Dab { angle: 0.4, aspect: 0.7, threshold, ..dab(30.3, 29.6, 10.0) };
+        let (smooth, hard, eased) = (alphas(shaped([0.0; 2])), alphas(shaped([0.5, 0.0])), alphas(shaped([0.5, 0.5])));
+        let soft = |a: &[u8]| a.iter().filter(|&&v| v != 0 && v != 255).count();
+        let inked = |a: &[u8]| a.iter().filter(|&&v| v != 0).count();
+        println!(
+            "soft pixels: {} smooth, {} hard, {} eased; inked: {} smooth, {} hard",
+            soft(&smooth),
+            soft(&hard),
+            soft(&eased),
+            inked(&smooth),
+            inked(&hard)
+        );
+        assert!(soft(&smooth) > 40, "the dab without a threshold keeps its soft rim");
+        assert_eq!(soft(&hard), 0, "made hard: whole pixels or none");
+        for (k, (&s, &h)) in smooth.iter().zip(&hard).enumerate() {
+            // (pixels a hair either side of half covered could round either way)
+            if s >= 130 {
+                assert_eq!(h, 255, "pixel {k}: {s} covered paints fully");
+            } else if s <= 125 {
+                assert_eq!(h, 0, "pixel {k}: {s} covered paints nothing");
+            }
+        }
+        // a soft share: what is over a quarter but not over half stays as it is
+        assert!(soft(&eased) > 0 && soft(&eased) < soft(&smooth), "{} of {}", soft(&eased), soft(&smooth));
+        assert!(eased.iter().all(|&v| v == 0 || v == 255 || (62..=130).contains(&v)), "eased rim");
+        // a threshold of none (0, below, or not a number) leaves the coverage as it is
+        let none = |threshold: [f32; 2]| Dab { threshold, ..dab(0.0, 0.0, 1.0) }.made_hard(0.3);
+        assert_eq!((none([0.0, 0.0]), none([-0.5, 0.0]), none([f32::NAN, 0.0])), (None, None, None));
+        // the whole threshold: anything covered paints fully; a soft share not a number is none
+        assert_eq!(Dab { threshold: [1.0, 0.0], ..dab(0.0, 0.0, 1.0) }.made_hard(0.01), Some(1.0));
+        assert_eq!(Dab { threshold: [0.5, f32::NAN], ..dab(0.0, 0.0, 1.0) }.made_hard(0.4), Some(0.0));
     }
 
     #[test]

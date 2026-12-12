@@ -557,10 +557,14 @@ the Craft apps' plugin host gives (`<prefix>_brush_in`, `_out`, `_import`, `_loa
   own strength (as a grain; turned by whole quarters), a second stroke combined with the first (as a
   dual brush), the opacity range its slider gives, and whether its stamps move paint (laid as a
   smudge's). Not laid yet: an airbrush's dabs while the pen holds still, the colours under a dab it
-  asks about, a texture moved per dab, lightness and threshold words.
+  asks about, a texture moved per dab and the lightness word.
 - **Strokes.** Each stroke's samples (as the brush's smoothing settles them) go to it, and the dabs it
   answers are laid by the app's own stamp engine: the sliders, the colour, the tools, undo and every
-  layer work as with any brush. A start, a batch of samples or an end may take 40 million steps, a
+  layer work as with any brush. A dab's threshold words make its tip hard, as a brush with
+  anti-aliasing off draws: with a threshold over 0 (at most 1), each pixel its tip covers by more
+  than 1 less the threshold paints fully, each it covers by no more than the next word's share
+  (0 to 1) less than that not at all, and those between as they are (a threshold of a half and a
+  share of 0: whole pixels, the ones covered more than half). A start, a batch of samples or an end may take 40 million steps, a
   quarter of a second; a copy that runs over, traps or answers nonsense turns its plugin off. The
   brush's preview in the library is a stroke the engine draws.
 - **Studio.** `studio` names one of its actions: `brush.data` hands it the current brush's data (in

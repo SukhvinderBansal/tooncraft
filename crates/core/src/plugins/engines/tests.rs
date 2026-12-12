@@ -455,6 +455,36 @@ fn a_look_is_fitted_onto_the_apps_painting() {
     assert_eq!(texture_blend_of(42), BlendMode::Height);
 }
 
+/// A dab's threshold words (16, the threshold; 17, the share under it kept) make its tip hard, as
+/// a brush with anti-aliasing off draws: at a half, every pixel its tip covers by more than half
+/// paints fully and the rest not at all; a threshold of 0, below or not a number leaves it smooth.
+#[test]
+fn a_dabs_threshold_words_make_its_tip_hard() {
+    let fitted = fit(door::read_look(&square_look(4)).unwrap(), &"ef".repeat(32)).unwrap();
+    let dab = |threshold: f32, kept: f32| {
+        let mut words = [0_u32; 24];
+        for (i, v) in [(0, 10.0_f32), (1, 20.0), (2, 6.0), (4, 1.0), (5, 1.0), (6, 1.0), (16, threshold), (17, kept)] {
+            words[i] = v.to_bits();
+        }
+        dab_of(&door::Dab { words }, &fitted, false).unwrap()
+    };
+    let hard = dab(0.5, 0.0);
+    assert_eq!(hard.threshold, [0.5, 0.0]);
+    assert_eq!([0.2, 0.5, 0.51, 0.9].map(|c| hard.made_hard(c)), [Some(0.0), Some(0.0), Some(1.0), Some(1.0)]);
+    // a share kept: under a half by no more than that share of it stays as it is
+    let eased = dab(0.5, 0.5);
+    assert_eq!(eased.threshold, [0.5, 0.5]);
+    assert_eq!([0.2, 0.4, 0.6].map(|c| eased.made_hard(c)), [Some(0.0), Some(0.4), Some(1.0)]);
+    // past the ends: held to them
+    assert_eq!(dab(1.7, 2.0).threshold, [1.0, 1.0]);
+    assert_eq!(dab(0.5, -1.0).threshold, [0.5, 0.0]);
+    // none: smooth as before
+    for none in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+        let d = dab(none, 0.0);
+        assert_eq!((d.threshold, d.made_hard(0.3)), ([0.0; 2], None), "{none}");
+    }
+}
+
 // ---- the universal Krita brushes plugin the app comes with
 
 const KRITA: &str = "io.github.artcraftandroid.krita-brushes";
@@ -821,12 +851,11 @@ fn brush_sets_come_in_through_the_brush_engine_plugin_and_draw_as_procraft_draws
 
 const IBIS: &str = "io.github.artcraftandroid.ibis-brushes";
 
-/// The plugin for brushes shared as QR code pictures, as the app comes with it: a picture of a
-/// Double brush's code (one of our own, `ibis-double.png`) comes in as a brush its engine draws,
-/// its body in the brush's own colour (white) over an outline in the current one (black).
-#[test]
-fn a_qr_code_brush_comes_in_and_draws_through_the_bundled_plugin() {
-    let dir = store("ibis");
+/// The plugin for brushes shared as QR code pictures as the app comes with it, on, with a session
+/// working with it that took in the brushes of the picture `png` (called `file`) into a library in
+/// the store `name`.
+fn ibis_on(name: &str, png: &[u8], file: &str) -> (Arc<Plugins>, Arc<Session>, std::path::PathBuf) {
+    let dir = store(name);
     let ibis: Vec<(&str, &[u8])> =
         crate::plugins::bundled::BUNDLED.iter().filter(|(n, _)| *n == "ibis-brushes").copied().collect();
     let plugins = Plugins::kept_in(Some(dir.clone()), &ibis);
@@ -835,7 +864,46 @@ fn a_qr_code_brush_comes_in_and_draws_through_the_bundled_plugin() {
     assert_eq!(plugins.set_on(IBIS.into(), true), None);
     assert!(wait_for(Duration::from_secs(60), || !plugins.engines.engines().is_empty()), "its door opened");
     session.set_brush_folder(dir.join("library").to_string_lossy().into_owned());
-    assert!(session.import_brushes(include_bytes!("ibis-double.png").to_vec(), "double.png".into()).is_ok());
+    assert!(session.import_brushes(png.to_vec(), file.into()).is_ok());
+    (plugins, session, dir)
+}
+
+/// A stroke of the brush picked, in black at 30 px, across the canvas at y 60 (from x 20 to 180, 2
+/// ms a pixel, as a pen drawing at 500 pixels a second, pressed fully) on a new layer: its pixels
+/// (premultiplied RGBA, 200 × 120).
+fn ibis_stroke(session: &Session) -> Vec<u8> {
+    let mut st = session.shared.state.lock();
+    let e = &mut st.editor;
+    e.set_colour(Rgba::BLACK);
+    e.pick_tool(Tool::Brush);
+    e.set_brush_strength(1.0);
+    // the app reads no size of its own in the code, so the brush comes in at a new brush's (129 px,
+    // wider than the canvas is tall, its body over every pixel down the middle): it draws at its
+    // own 30 px
+    e.set_brush_size_px(30.0);
+    assert_eq!(e.brush_size_px(), 30.0);
+    assert!(e.add_drawing_layer() || e.current_drawing().is_none());
+    let to = e.view().to_screen();
+    for (k, x) in (20..=180).enumerate() {
+        e.set_pen_time(k as f64 * 0.002);
+        let p = to.apply(Vec2::new(x as f32, 60.0));
+        if k == 0 {
+            assert!(e.stroke_begin(p, 1.0));
+        } else {
+            e.stroke_to(p, 1.0);
+        }
+    }
+    e.stroke_end();
+    let layer = e.current_drawing().and_then(|d| d.layers.get(e.selected_drawing_layer())).unwrap();
+    layer.pixels.read_rect(layer.pixels.bounds())
+}
+
+/// The plugin for brushes shared as QR code pictures, as the app comes with it: a picture of a
+/// Double brush's code (one of our own, `ibis-double.png`) comes in as a brush its engine draws,
+/// its body in the brush's own colour (white) over an outline in the current one (black).
+#[test]
+fn a_qr_code_brush_comes_in_and_draws_through_the_bundled_plugin() {
+    let (plugins, session, dir) = ibis_on("ibis", include_bytes!("ibis-double.png"), "double.png");
     // a picture with no code in it says so, not that it holds no brushes
     let mut white = Vec::new();
     image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 255]))
@@ -844,33 +912,7 @@ fn a_qr_code_brush_comes_in_and_draws_through_the_bundled_plugin() {
     assert_eq!(session.import_brushes(white, "white.png".into()), Err(crate::BrushImportError::NoCodes));
     let binding = pick_engine_brush(&session, "Untitled Brush");
     assert!(plugins.engines.look_settled(&binding));
-    let pixels = {
-        let mut st = session.shared.state.lock();
-        let e = &mut st.editor;
-        e.set_colour(Rgba::BLACK);
-        e.pick_tool(Tool::Brush);
-        e.set_brush_strength(1.0);
-        // the app reads no size of its own in the code, so the brush comes in at a new brush's
-        // (129 px, wider than the canvas is tall, its body over every pixel down the middle): it
-        // draws at its own 30 px
-        e.set_brush_size_px(30.0);
-        assert_eq!(e.brush_size_px(), 30.0);
-        assert!(e.add_drawing_layer() || e.current_drawing().is_none());
-        let to = e.view().to_screen();
-        // 2 ms a pixel, as a pen drawing at 500 pixels a second
-        for (k, x) in (20..=180).enumerate() {
-            e.set_pen_time(k as f64 * 0.002);
-            let p = to.apply(Vec2::new(x as f32, 60.0));
-            if k == 0 {
-                assert!(e.stroke_begin(p, 1.0));
-            } else {
-                e.stroke_to(p, 1.0);
-            }
-        }
-        e.stroke_end();
-        let layer = e.current_drawing().and_then(|d| d.layers.get(e.selected_drawing_layer())).unwrap();
-        layer.pixels.read_rect(layer.pixels.bounds())
-    };
+    let pixels = ibis_stroke(&session);
     let px = |y: usize| &pixels[(y * 200 + 100) * 4..(y * 200 + 100) * 4 + 4];
     let inked: Vec<usize> = (0..120).filter(|&y| px(y)[3] > 200).collect();
     assert!(inked.len() > 4, "the stroke laid ink: {inked:?}");
@@ -884,22 +926,49 @@ fn a_qr_code_brush_comes_in_and_draws_through_the_bundled_plugin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A QR code brush with anti-aliasing off (one of our own, `ibis-aliased.png`: the Double brush of
+/// `ibis-double.png` with only that switch turned off) draws hard pixel edges through the bundled
+/// plugin, as its engine marks each dab hard: every pixel the middle of its stroke lays is whole or
+/// clear, where the brush with anti-aliasing on has a soft rim along both edges.
+#[test]
+fn a_qr_code_brush_without_anti_aliasing_draws_hard_pixel_edges() {
+    let drawn = |name: &str, png: &[u8], file: &str| {
+        let (plugins, session, dir) = ibis_on(name, png, file);
+        let binding = pick_engine_brush(&session, "Untitled Brush");
+        assert!(plugins.engines.look_settled(&binding));
+        let pixels = ibis_stroke(&session);
+        plugins.stop_all();
+        drop(plugins);
+        let _ = std::fs::remove_dir_all(&dir);
+        // the stroke's middle, clear of its ends' ramps: x 60 to 140, every row
+        let alphas: Vec<u8> = (0..120)
+            .flat_map(|y| (60..=140).map(move |x| (x, y)))
+            .map(|(x, y)| pixels[(y * 200 + x) * 4 + 3])
+            .collect();
+        let soft = alphas.iter().filter(|&&a| a != 0 && a != 255).count();
+        let inked = alphas.iter().filter(|&&a| a != 0).count();
+        let mut seen: Vec<u8> = alphas.iter().copied().filter(|&a| a != 0 && a != 255).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        (soft, inked, seen)
+    };
+    let (smooth_soft, smooth_inked, _) = drawn("ibis-smooth", include_bytes!("ibis-double.png"), "double.png");
+    let (hard_soft, hard_inked, seen) = drawn("ibis-aliased", include_bytes!("ibis-aliased.png"), "aliased.png");
+    println!(
+        "x 60..140: {smooth_soft} soft of {smooth_inked} inked with anti-aliasing, {hard_soft} of {hard_inked} without (soft alphas {seen:?})"
+    );
+    assert!(smooth_soft >= 80, "anti-aliased: a soft rim along each edge: {smooth_soft}");
+    assert!(hard_inked >= 81 * 20, "the stroke laid ink: {hard_inked}");
+    assert_eq!(hard_soft, 0, "without anti-aliasing every pixel is whole or clear: {seen:?}");
+}
+
 /// A brush whose code an app version before 14.1 wrote (one of our own, `ibis-older.png`: a fresh
 /// pen's code as 13.1 writes it, with no place for its ends' durations), in the plugin's own studio:
 /// its End duration dragged to 1.43 changes the brush and stays 1.43, there again when the studio
 /// opens again, not back at 1.00.
 #[test]
 fn an_older_qr_code_brush_keeps_the_end_duration_its_studio_slider_is_dragged_to() {
-    let dir = store("ibis-older");
-    let ibis: Vec<(&str, &[u8])> =
-        crate::plugins::bundled::BUNDLED.iter().filter(|(n, _)| *n == "ibis-brushes").copied().collect();
-    let plugins = Plugins::kept_in(Some(dir.clone()), &ibis);
-    let session = Session::with_canvas(200, 120, 24);
-    session.use_plugins(Arc::clone(&plugins));
-    assert_eq!(plugins.set_on(IBIS.into(), true), None);
-    assert!(wait_for(Duration::from_secs(60), || !plugins.engines.engines().is_empty()), "its door opened");
-    session.set_brush_folder(dir.join("library").to_string_lossy().into_owned());
-    assert!(session.import_brushes(include_bytes!("ibis-older.png").to_vec(), "older.png".into()).is_ok());
+    let (plugins, session, dir) = ibis_on("ibis-older", include_bytes!("ibis-older.png"), "older.png");
     let binding = pick_engine_brush(&session, "Older pen");
     let end_duration = || {
         plugins.panel().and_then(|p| {

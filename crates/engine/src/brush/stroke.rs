@@ -157,6 +157,10 @@ pub struct Dab {
     pub tip: u16,
     /// Mirrored across and down, besides the brush's own flips.
     pub flip: [bool; 2],
+    /// Its shape made hard (an outside engine's threshold; a first number of 0 for none): a pixel
+    /// its shape covers by more than 1 less the first (0..1) takes it fully, one it covers by no
+    /// more than the second's share (0..1) less than that not at all, one between as it is.
+    pub threshold: [f32; 2],
 }
 
 impl Dab {
@@ -180,7 +184,26 @@ impl Dab {
             second: false,
             tip: 0,
             flip: [false; 2],
+            threshold: [0.0; 2],
         }
+    }
+
+    /// Its shape's coverage `c` (0..1) made hard by its threshold (see [`Dab::threshold`]); none
+    /// without one.
+    pub fn made_hard(&self, c: f32) -> Option<f32> {
+        let [level, soft] = self.threshold;
+        if level.is_nan() || level <= 0.0 {
+            return None;
+        }
+        let tolerance = 1.0 - level.min(1.0);
+        let soft = if soft.is_finite() { soft.clamp(0.0, 1.0) } else { 0.0 };
+        Some(if c > tolerance {
+            1.0
+        } else if c <= (1.0 - soft) * tolerance {
+            0.0
+        } else {
+            c
+        })
     }
 
     /// Its shape's coverage `c` (0..1) at `across` (0 its left side, 1 its right, along its turn)
@@ -877,6 +900,7 @@ impl StrokeBuilder {
             second: false,
             tip: 0,
             flip: [false; 2],
+            threshold: [0.0; 2],
         }
     }
 
