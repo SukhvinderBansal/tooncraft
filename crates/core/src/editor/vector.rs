@@ -10,6 +10,7 @@ use tooncraft_engine::paint::{PaintMode, StrokePaint};
 use tooncraft_engine::project::Project;
 use tooncraft_engine::raster::{Raster, TILE};
 use tooncraft_engine::transform::Transform;
+use tooncraft_engine::vector::live::LiveLine;
 use tooncraft_engine::vector::path::Subpath;
 use tooncraft_engine::vector::path_layer::PathArt;
 use tooncraft_engine::vector::{Paint, VectorArt, VectorShape, tools};
@@ -32,6 +33,9 @@ pub(super) struct VectorStroke {
     pub kind: VectorKind,
     /// The line's points so far (canvas pixels).
     points: Vec<Vec2>,
+    /// The line's outline as it grows, kept in runs: the next points outline and fill only the
+    /// runs near their piece.
+    live: LiveLine,
     /// The stroke stamped at full strength, and what stamps it: the outline is traced from it.
     stamp: Raster,
     stamper: Option<StrokePaint>,
@@ -77,6 +81,7 @@ impl VectorStroke {
         VectorStroke {
             kind,
             points: Vec::new(),
+            live: LiveLine::new(width, brush.line_cap, brush.line_join),
             stamp: Raster::new(w, h),
             stamper,
             base: layer.clone(),
@@ -169,12 +174,15 @@ impl VectorStroke {
                 if self.points.len() == had {
                     return;
                 }
-                let line = self.line(&self.points);
+                self.live.extend(self.points.get(had..).unwrap_or_default());
                 let reach = self.base.reach();
+                let fill = self.fill.map(|f| (f, self.points.as_slice()));
                 match self.changed_tiles(had).filter(|_| self.shown == Some(layer.stamp())) {
                     // only the tiles the new piece reaches, put back as they were and the whole
                     // line drawn within them (the same pixels as drawing it all again: a line
-                    // that long redrawn at each batch held the frames up longer the longer it got)
+                    // that long redrawn at each batch held the frames up longer the longer it got),
+                    // from the runs of its outline near them (outlining it all again at each batch
+                    // cost as much, 5 ms a pen sample on a PC)
                     Some(tiles) => {
                         let t = TILE as i32;
                         for ty in tiles.y0 / t..tiles.y1 / t {
@@ -182,11 +190,11 @@ impl VectorStroke {
                                 layer.set_tile_at(tx, ty, self.base.tile_at(tx, ty));
                             }
                         }
-                        line.draw_within(layer, tiles.intersect(reach));
+                        self.live.draw_within(layer, tiles.intersect(reach), self.colour, fill);
                     }
                     None => {
                         let mut shown = self.base.clone();
-                        line.draw_within(&mut shown, reach);
+                        self.live.draw_within(&mut shown, reach, self.colour, fill);
                         *layer = shown;
                     }
                 }

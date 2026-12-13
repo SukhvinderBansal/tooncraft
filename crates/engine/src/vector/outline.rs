@@ -8,7 +8,7 @@ use crate::geom::Vec2;
 /// How far an arc's straight pieces may stray from the true arc, canvas pixels.
 const ARC_TOLERANCE: f32 = 0.1;
 /// Points closer than this are one.
-const SAME_POINT: f32 = 1e-3;
+pub(super) const SAME_POINT: f32 = 1e-3;
 /// A miter longer than this many half widths is cut back to a bevel.
 const MITER_LIMIT: f32 = 4.0;
 
@@ -71,7 +71,7 @@ pub fn disc(centre: Vec2, radius: f32) -> Vec<Vec2> {
         .collect()
 }
 
-fn dir(w: &[Knot]) -> Vec2 {
+pub(super) fn dir(w: &[Knot]) -> Vec2 {
     match w {
         [a, b] => (b.at - a.at).normalized_or(Vec2::new(1.0, 0.0)),
         _ => Vec2::new(1.0, 0.0),
@@ -79,12 +79,12 @@ fn dir(w: &[Knot]) -> Vec2 {
 }
 
 /// The left-hand normal of a direction on a y-down page (pointing left of travel as seen).
-fn left(d: Vec2) -> Vec2 {
+pub(super) fn left(d: Vec2) -> Vec2 {
     Vec2::new(d.y, -d.x)
 }
 
 /// The edge on the left of `pts` going forward.
-fn side(pts: &[Knot], dirs: &[Vec2], join: LineJoin, out: &mut Vec<Vec2>) {
+pub(super) fn side(pts: &[Knot], dirs: &[Vec2], join: LineJoin, out: &mut Vec<Vec2>) {
     let Some(first) = pts.first() else { return };
     let Some(&d0) = dirs.first() else { return };
     out.push(first.at + left(d0) * first.radius);
@@ -138,7 +138,7 @@ fn corner(k: &Knot, din: Vec2, dout: Vec2, join: LineJoin, out: &mut Vec<Vec2>) 
 }
 
 /// The cap at the end `k` of a line going `d` there, from its left edge round to its right.
-fn cap_at(k: Knot, d: Vec2, cap: LineCap, out: &mut Vec<Vec2>) {
+pub(super) fn cap_at(k: Knot, d: Vec2, cap: LineCap, out: &mut Vec<Vec2>) {
     let l = left(d);
     match cap {
         LineCap::Butt => {}

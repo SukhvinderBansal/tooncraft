@@ -164,3 +164,83 @@ fn a_strokes_end_costs_about_the_same_however_many_lines_the_layer_holds() {
     assert!(cut_many < (4.0 * cut_few).max(cut_few + 25.0), "a cut's end {cut_many:.2} ms against {cut_few:.2} ms");
     assert!(line_many < 120.0 && cut_many < 120.0, "{line_many:.2} ms, {cut_many:.2} ms");
 }
+
+/// 3. A line's pen samples cost about what they did at its start once it is 6000 samples long,
+///    well within a frame: each outlines and fills only the runs of the line's outline near its
+///    piece (#82: outlining the whole line again at each sample took 5 ms a sample on the PC, most
+///    16, and a tablet lagged behind the pen).
+#[test]
+fn a_vector_lines_pen_samples_cost_the_same_however_long_it_gets() {
+    use tooncraft_engine::brush::{LineCap, LineJoin};
+    use tooncraft_engine::vector::VectorShape;
+    let (w, h) = (1920u32, 1080u32);
+    let run = w as f32 - 200.0;
+    // back and forth across the page, wavering, 1.5 px between samples
+    let pts: Vec<Vec2> = (0..6000)
+        .map(|i| {
+            let s = i as f32 * 1.5;
+            let row = (s / run).floor();
+            let along = s - row * run;
+            let x = if row as i32 % 2 == 0 { 100.0 + along } else { w as f32 - 100.0 - along };
+            Vec2::new(x, 80.0 + (row % 12.0) * (h as f32 - 160.0) / 12.0 + 10.0 * (s * 0.02).sin())
+        })
+        .collect();
+    let width = 50.0;
+    let mut e = editor(w, h, width);
+    let id = e.tool_brush().brush.clone();
+    if let Some(b) = e.library.find(&id).and_then(|(c, b)| e.library.get_mut(c, b)) {
+        (b.line_cap, b.line_join) = (LineCap::Round, LineJoin::Round);
+    }
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    e.set_pen_time(0.0);
+    assert!(e.stroke_begin(pts[0], 1.0));
+    let mut each = Vec::new();
+    for (k, p) in pts.iter().enumerate().skip(1) {
+        e.set_pen_time(k as f64 / 240.0);
+        let t = Instant::now();
+        e.stroke_to(*p, 1.0);
+        each.push(ms(t));
+    }
+    let median = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let n = each.len();
+    let (first, last) = (median(&each[10..310]), median(&each[n - 300..]));
+    let most = each.iter().copied().fold(0.0, f64::max);
+    // what the old way did besides at the end: the whole line outlined and filled within the
+    // tiles round its last piece (the median of 5)
+    let line = VectorShape::stroked(&pts, Rgba::from_rgb_hex(0x101010), width, LineCap::Round, LineJoin::Round);
+    let at = pts[pts.len() - 1];
+    let tiles = IRect::new(
+        at.x as i32 / 64 * 64 - 64,
+        at.y as i32 / 64 * 64 - 64,
+        at.x as i32 / 64 * 64 + 128,
+        at.y as i32 / 64 * 64 + 128,
+    );
+    let mut scratch = tooncraft_engine::raster::Raster::new(w, h);
+    let old: Vec<f64> = (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            line.draw_within(&mut scratch, tiles);
+            ms(t)
+        })
+        .collect();
+    let old = last + median(&old);
+    let t = Instant::now();
+    e.stroke_end();
+    let end = ms(t);
+    println!(
+        "a pen sample (median): {first:.3} ms at the start, {last:.3} ms {n} samples on (most {most:.2} ms), the old way about {old:.3} ms; the end {end:.2} ms"
+    );
+    // the eraser across the lines, for its numbers (its samples stamp only their own dabs)
+    e.tap_tool(Tool::Eraser);
+    let cut: Vec<Vec2> = (0..600).map(|i| Vec2::new(300.0 + i as f32 * 2.0, 60.0 + i as f32 * 1.6)).collect();
+    let (_, cut_sample, cut_most, cut_end) = timed(&mut e, &cut);
+    println!("the eraser across them: a sample {cut_sample:.3} ms (most {cut_most:.2} ms), the end {cut_end:.2} ms");
+    let bound = (2.0 * first).max(first + 0.5);
+    assert!(last < bound, "{last:.3} ms a sample at the end against {first:.3} ms at the start");
+    assert!(old > bound, "the old way would take only {old:.3} ms a sample at the end");
+    assert!(last < 1.5, "{last:.3} ms a sample");
+}

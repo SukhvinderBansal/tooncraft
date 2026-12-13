@@ -3,7 +3,7 @@
 //! (a long line redrawn whole at each batch held a phone's frames up 92-151 ms, longer the longer
 //! the line got: An Algerian guy, discord).
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tooncraft_engine::brush::{BrushMode, BrushSettings, Dab, LineCap, LineJoin};
 use tooncraft_engine::colour::Rgba;
@@ -135,9 +135,23 @@ fn corners() -> Vec<Vec2> {
     out
 }
 
+/// The middle of `v` (ms), so that one batch the machine held up doesn't decide it.
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    match v.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => v[n / 2],
+        n => (v[n / 2 - 1] + v[n / 2]) / 2.0,
+    }
+}
+
 /// A Round Line 50 px drawn across a 1920 × 1080 picture, 4 pen samples a batch (a 240 Hz pen
-/// shown at 60 frames a second), 1.5 px apart: how long each batch takes and how many of the
-/// picture's tiles each changes (each sent to the GPU again), at its start and once it is long.
+/// shown at 60 frames a second), 1.5 px apart, 6000 points: how long each batch takes, how many
+/// of the outline's points it fills and how many of the picture's tiles it changes (each sent to
+/// the GPU again), at its start and once it is long; against the whole line outlined and filled
+/// within the same tiles at each batch, as the preview did before (#82: 5 ms a pen sample on the
+/// PC at any length, most 16; a tablet lagged behind the pen).
 #[test]
 fn a_long_vector_line_costs_each_batch_about_what_a_short_one_does() {
     let (w, h) = (1920u32, 1080u32);
@@ -159,40 +173,54 @@ fn a_long_vector_line_costs_each_batch_about_what_a_short_one_does() {
             .map(|(tx, ty)| r.tile_version_at(tx, ty))
             .collect()
     };
-    let mut times: Vec<Duration> = Vec::new();
-    let mut changed: Vec<usize> = Vec::new();
-    for some in points.chunks(4) {
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let batches = points.len().div_ceil(4);
+    let (start, end) = (10..60, batches - 50..batches);
+    // per batch in the two stretches: its time, the outline's points it filled, the tiles it
+    // changed; and the old way's time and points there
+    let (mut now_ms, mut now_pts, mut old_ms, mut old_pts, mut changed) =
+        ([vec![], vec![]], [vec![], vec![]], [vec![], vec![]], [vec![], vec![]], [vec![], vec![]]);
+    let mut scratch = under.clone();
+    let mut most: f64 = 0.0;
+    for (b, some) in points.chunks(4).enumerate() {
         let dabs: Vec<Dab> = some.iter().map(|p| Dab::round(p.x, p.y, 25.0)).collect();
-        let before = tiles(&layer);
-        let began = Instant::now();
+        let which = if start.contains(&b) {
+            Some(0)
+        } else if end.contains(&b) {
+            Some(1)
+        } else {
+            None
+        };
+        let before = which.map(|_| tiles(&layer));
+        let had = s.points.len();
+        let t = Instant::now();
         s.add(&dabs, &mut layer);
-        times.push(began.elapsed());
-        changed.push(before.iter().zip(tiles(&layer)).filter(|(a, b)| **a != *b).count());
+        let took = ms(t);
+        most = most.max(took);
+        let Some(i) = which else { continue };
+        let area = s.changed_tiles(had).unwrap_or(IRect::EMPTY).intersect(under.reach());
+        now_ms[i].push(took);
+        now_pts[i].push(s.live.outlines_within(area).iter().map(Vec::len).sum::<usize>() as f64);
+        changed[i].push(before.unwrap_or_default().iter().zip(tiles(&layer)).filter(|(a, b)| **a != *b).count());
+        // the old way: the whole line outlined, filled within the same tiles
+        let t = Instant::now();
+        let line = s.line(&s.points);
+        line.draw_within(&mut scratch, area);
+        old_ms[i].push(ms(t));
+        old_pts[i].push(line.stroke_outlines().iter().map(Vec::len).sum::<usize>() as f64);
     }
-    // the median of the batches, so one batch the machine held up (a 20 ms spike from another
-    // job, seen once) doesn't decide it
-    let ms = |d: &[Duration]| {
-        let mut v: Vec<f64> = d.iter().map(|t| t.as_secs_f64() * 1000.0).collect();
-        v.sort_by(f64::total_cmp);
-        match v.len() {
-            0 => 0.0,
-            n if n % 2 == 1 => v[n / 2],
-            n => (v[n / 2 - 1] + v[n / 2]) / 2.0,
-        }
-    };
-    let mean = |d: &[Duration]| d.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0 / d.len().max(1) as f64;
-    let (first, last) = (&times[10..60], &times[times.len() - 50..]);
-    let most = times.iter().max().map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-    let tiles_first = changed[10..60].iter().max().copied().unwrap_or(0);
-    let tiles_last = changed[changed.len() - 50..].iter().max().copied().unwrap_or(0);
+    let tiles_most = |v: &[usize]| v.iter().max().copied().unwrap_or(0);
+    let [(a, b), (oa, ob), (pa, pb), (qa, qb)] =
+        [&now_ms, &old_ms, &now_pts, &old_pts].map(|v| (median(&v[0]), median(&v[1])));
     println!(
-        "a batch (median, mean): {:.2}, {:.2} ms at the start, {:.2}, {:.2} ms once {} points long (most {most:.2} ms); tiles changed a batch: {tiles_first} at the start, {tiles_last} at the end (of {}; {TILE} px each)",
-        ms(first),
-        mean(first),
-        ms(last),
-        mean(last),
-        points.len(),
-        changed.len()
+        "a batch (median): {a:.3} ms at the start, {b:.3} ms once {} points long (most {most:.2} ms); the old way {oa:.3} and {ob:.3} ms",
+        points.len()
+    );
+    println!("outline points filled a batch: {pa} at the start, {pb} at the end; the old way {qa} and {qb}");
+    println!(
+        "tiles changed a batch: {} at the start, {} at the end ({TILE} px each)",
+        tiles_most(&changed[0]),
+        tiles_most(&changed[1])
     );
     // the same pixels as the whole line drawn again
     let full = drawn_whole(&s, &under);
@@ -202,8 +230,14 @@ fn a_long_vector_line_costs_each_batch_about_what_a_short_one_does() {
     // each batch changes only the tiles round its own piece, however long the line is (its reach
     // twice the width and more each side of the piece: at most 5 × 5 tiles at 50 px; the whole
     // line redrawn changed 224 at its end)
-    assert!(tiles_last <= 25, "{tiles_last} tiles changed by a batch at the end");
-    // and costs about what one at the start does (well within a frame)
-    assert!(ms(last) < (3.0 * ms(first)).max(ms(first) + 2.0), "{:.2} ms against {:.2} ms", ms(last), ms(first));
-    assert!(ms(last) < 8.0, "{:.2} ms a batch", ms(last));
+    assert!(tiles_most(&changed[1]) <= 25, "{} tiles changed by a batch at the end", tiles_most(&changed[1]));
+    // the work a batch does: only the runs of the outline near its tiles (more at the end, where
+    // the row before runs through them too), not the whole line's (1029 points against 11950
+    // measured); the old way fails it by definition
+    assert!(pb * 5.0 < qb, "{pb} outline points a batch at the end against the whole line's {qb}");
+    // and its time stays within a frame (here both ways spend it filling the tiles: the rows are
+    // level, so the line's far parts cross no pixel row there; see the speed tests for a line that
+    // wavers, where the old way took 16 ms a batch)
+    assert!(b < (3.0 * a).max(a + 2.0), "{b:.3} ms a batch at the end against {a:.3} ms at the start");
+    assert!(b < 8.0, "{b:.3} ms a batch");
 }
