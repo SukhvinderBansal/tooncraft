@@ -5,14 +5,16 @@
 //! put where the curve comes closest to the points between (least squares, each point taken as far
 //! along the piece as it lies along the run, so unevenly spaced points fit as well as even ones).
 //! A piece whose points stray, on average squared, more than the tolerance is cut at its middle
-//! point and both halves fitted again; one of fewer than six points is taken as it comes. Then
-//! where two pieces meet each handle is turned toward the line through the other, as far as it
-//! goes (in steps) without the piece straying more than a few times the tolerance, so that the
-//! curve flows on through its points; and last each piece's handles are lengthened or shortened
-//! along the ways they now point until the curve comes as near its points as it can (each point
-//! taken where the curve comes nearest it). An outline is first cut at its corners (where the way
-//! it runs turns sharply over a few points, unlike the points round it), each part fitted on its
-//! own, so corners stay sharp; one with none is fitted all round, flowing on where it closes.
+//! point and both halves fitted again; one of fewer than six points is taken as it comes (but an
+//! outline's whole loop, back to its first point, is always cut once: a closed path of one point
+//! keeps nothing of the shape). Then where two pieces meet each handle is turned toward the line
+//! through the other, as far as it goes (in steps) without the piece straying more than a few
+//! times the tolerance, so that the curve flows on through its points; and last each piece's
+//! handles are lengthened or shortened along the ways they now point until the curve comes as
+//! near its points as it can (each point taken where the curve comes nearest it). An outline is
+//! first cut at its corners (where the way it runs turns sharply over a few points, unlike the
+//! points round it), each part fitted on its own, so corners stay sharp; one with none is fitted
+//! all round, flowing on where it closes.
 
 use crate::geom::Vec2;
 use crate::vector::path::{PathPoint, Subpath, cubic};
@@ -74,6 +76,20 @@ impl Fit {
 
 /// A run's pieces shorter than this many points are taken as fitted.
 const FEWEST_TO_CUT: usize = 6;
+
+/// Whether `pts` is a whole loop: three points or more, the last back on the first (an outline
+/// with no corner, or one, fitted from it round to it). One piece from a point round to itself
+/// makes a closed path of that one point, which is no outline: the shape it was traced from was
+/// lost (a tap's small dot traced within a loose tolerance, as a high vector smoothing gives, left
+/// nothing and the stroke went with it). Such a run is cut at its middle first, as one straying
+/// too far is.
+fn closes(pts: &[Vec2]) -> bool {
+    match (pts.first(), pts.last()) {
+        (Some(a), Some(b)) => pts.len() >= 3 && a.distance(*b) < super::outline::SAME_POINT,
+        _ => false,
+    }
+}
+
 /// The most pieces one run is cut into (a run of noise at no tolerance).
 const MOST_PIECES: usize = 1 << 16;
 /// How many times a piece's points are moved to where its curve comes nearest them and its
@@ -96,6 +112,8 @@ fn fit_run(pts: &[Vec2], tolerance: f32, how: Fit, round: bool) -> Vec<Piece> {
         return Vec::new();
     }
     let tolerance = if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 };
+    // an outline's whole loop (back to its first point) is never one piece: see `closes`
+    let whole_loop = how == Fit::Outline && closes(pts);
     let mut pieces = Vec::new();
     // the parts still to fit, the first part on top
     let mut todo = vec![(0usize, n - 1)];
@@ -103,7 +121,9 @@ fn fit_run(pts: &[Vec2], tolerance: f32, how: Fit, round: bool) -> Vec<Piece> {
         let Some(run) = pts.get(first..=last) else { continue };
         let piece = fit_piece(run, first, last);
         let count = last - first + 1;
-        if count < FEWEST_TO_CUT || mean_stray(&piece, run) <= tolerance || pieces.len() + todo.len() >= MOST_PIECES {
+        let fits = count < FEWEST_TO_CUT || mean_stray(&piece, run) <= tolerance;
+        let alone = whole_loop && first == 0 && last == n - 1;
+        if (fits && !alone) || pieces.len() + todo.len() >= MOST_PIECES {
             pieces.push(piece);
         } else {
             let middle = (first + last) / 2;

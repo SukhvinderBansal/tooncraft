@@ -245,3 +245,50 @@ fn the_same_picture_always_traces_the_same() {
     let fitted: Vec<_> = first.iter().map(|o| fit_outline(o, tolerance)).collect();
     assert_eq!(first.iter().map(|o| fit_outline(o, tolerance)).collect::<Vec<_>>(), fitted);
 }
+
+/// A small dot traced within a loose tolerance (a high vector smoothing) came within it of one
+/// curve from a point round to itself: a closed path of that one point, which no shape keeps, so
+/// a tester's taps with a Vector Shape brush left nothing. A whole loop is fitted in two pieces at
+/// least: every dot keeps its outline, as large as the traced one.
+#[test]
+fn a_small_dot_traced_loosely_keeps_its_outline() {
+    let mut lost = Vec::new();
+    for smoothing in [0.0488f32, 0.3, 0.5, 1.0] {
+        let tolerance = tools::outline_tolerance(smoothing);
+        let (mut dots, mut least, mut most) = (0, f32::MAX, 0.0f32);
+        for tenth in (20..=200).step_by(7) {
+            let across = tenth as f32 / 10.0;
+            for (ox, oy) in [(0.0, 0.0), (0.31, 0.5), (0.5, 0.29), (0.77, 0.71)] {
+                let mut r = Raster::new(40, 40);
+                VectorShape::filled(&[circle(20.0 + ox, 20.0 + oy, across / 2.0, 64)], Rgba::BLACK).draw(&mut r);
+                let runs = tools::trace(&r, TRACE_THRESHOLD);
+                if runs.is_empty() {
+                    continue;
+                }
+                dots += 1;
+                if tools::traced_shape(&r, Rgba::BLACK, smoothing).is_none() {
+                    lost.push(format!("smoothing {smoothing}: a dot {across} px across left nothing"));
+                }
+                for run in &runs {
+                    let fitted = fit_outline(run, tolerance);
+                    if fitted.points.len() < 2 {
+                        continue;
+                    }
+                    let traced = crate::vector::path::signed_area(run).abs();
+                    let share = crate::vector::path::signed_area(&flat(&fitted)).abs() / traced.max(1e-6);
+                    least = least.min(share);
+                    most = most.max(share);
+                    if !(0.6..=1.5).contains(&share) {
+                        lost.push(format!(
+                            "smoothing {smoothing}: a dot {across} px across fitted to {share:.2} of its area"
+                        ));
+                    }
+                }
+            }
+        }
+        println!(
+            "dots 2 to 20 px traced at vector smoothing {smoothing}: {dots} dots, the fitted outlines {least:.2} to {most:.2} of the traced area"
+        );
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}

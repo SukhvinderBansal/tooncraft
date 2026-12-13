@@ -523,6 +523,10 @@ mod erase_tests;
 mod speed_tests;
 
 #[cfg(test)]
+#[path = "vector_tap_tests.rs"]
+mod tap_tests;
+
+#[cfg(test)]
 mod tests {
     use tooncraft_engine::brush::BrushMode;
     use tooncraft_engine::colour::Rgba;
