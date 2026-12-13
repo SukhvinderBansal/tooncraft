@@ -8,6 +8,8 @@ use tooncraft_engine::brush::BrushMode;
 use tooncraft_engine::colour::Rgba;
 use tooncraft_engine::geom::{Affine, IRect, Vec2};
 use tooncraft_engine::project::Project;
+use tooncraft_engine::raster::Raster;
+use tooncraft_engine::vector::scan::{self, Coverage};
 
 use crate::editor::{Editor, Tool, Viewport};
 
@@ -165,6 +167,83 @@ fn a_strokes_end_costs_about_the_same_however_many_lines_the_layer_holds() {
     assert!(line_many < 120.0 && cut_many < 120.0, "{line_many:.2} ms, {cut_many:.2} ms");
 }
 
+/// The fill as it was before (#82), kept to time the old way against: each of a pixel row's
+/// sixteen lines added its inside spans to every pixel they crossed, one by one.
+fn old_coverage(outlines: &[Vec<Vec2>], clip: IRect) -> Coverage {
+    let rect = scan::bounds(outlines).intersect(clip);
+    if rect.is_empty() {
+        return Coverage { rect: IRect::EMPTY, values: Vec::new() };
+    }
+    let (w, h) = (rect.width() as usize, rect.height() as usize);
+    let mut values = vec![0.0f32; w * h];
+    // top, bottom, x at the top, slope, winding
+    let mut edges: Vec<(f32, f32, f32, f32, i32)> = Vec::new();
+    for o in outlines.iter().filter(|o| o.len() >= 3) {
+        for (i, &a) in o.iter().enumerate() {
+            let b = o[(i + 1) % o.len()];
+            if !a.is_finite() || !b.is_finite() || a.y == b.y {
+                continue;
+            }
+            let (t, d, wind) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
+            if d.y <= rect.y0 as f32 || t.y >= rect.y1 as f32 {
+                continue;
+            }
+            edges.push((t.y, d.y, t.x, (d.x - t.x) / (d.y - t.y), wind));
+        }
+    }
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut next, mut active, mut crossings) = (0, Vec::new(), Vec::<(f32, i32)>::new());
+    let share = 1.0 / 16.0;
+    for row in 0..h {
+        let line = &mut values[row * w..(row + 1) * w];
+        for k in 0..16 {
+            let y = rect.y0 as f32 + row as f32 + (k as f32 + 0.5) * share;
+            while next < edges.len() && edges[next].0 <= y {
+                active.push(edges[next]);
+                next += 1;
+            }
+            active.retain(|e| e.1 > y);
+            crossings.clear();
+            crossings.extend(active.iter().map(|e| (e.2 + (y - e.0) * e.3, e.4)));
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (mut wind, mut from) = (0, 0.0);
+            for &(x, dw) in &crossings {
+                let was_in = wind != 0;
+                wind += dw;
+                if !was_in && wind != 0 {
+                    from = x;
+                } else if was_in && wind == 0 {
+                    let wf = w as f32;
+                    let (a, b) = ((from - rect.x0 as f32).clamp(0.0, wf), (x - rect.x0 as f32).clamp(0.0, wf));
+                    if b <= a {
+                        continue;
+                    }
+                    let (first, last) = (a.floor() as usize, (b.ceil() as usize).saturating_sub(1));
+                    if first == last {
+                        line[first] += (b - a) * share;
+                        continue;
+                    }
+                    line[first] += (first as f32 + 1.0 - a) * share;
+                    for v in &mut line[first + 1..last] {
+                        *v += share;
+                    }
+                    line[last] += (b - last as f32) * share;
+                }
+            }
+        }
+    }
+    for v in &mut values {
+        *v = v.clamp(0.0, 1.0);
+    }
+    Coverage { rect, values }
+}
+
+/// `shape`'s stroke drawn within `clip` the old way: its outline filled by [`old_coverage`].
+fn old_draw_within(shape: &tooncraft_engine::vector::VectorShape, target: &mut Raster, clip: IRect) {
+    let cov = old_coverage(&shape.stroke_outlines(), clip.intersect(target.reach()));
+    shape.stroke.lay(target, &cov);
+}
+
 /// 3. A line's pen samples cost about what they did at its start once it is 6000 samples long,
 ///    well within a frame: each outlines and fills only the runs of the line's outline near its
 ///    piece (#82: outlining the whole line again at each sample took 5 ms a sample on the PC, most
@@ -219,22 +298,49 @@ fn a_vector_lines_pen_samples_cost_the_same_however_long_it_gets() {
         at.x as i32 / 64 * 64 + 128,
         at.y as i32 / 64 * 64 + 128,
     );
-    let mut scratch = tooncraft_engine::raster::Raster::new(w, h);
-    let old: Vec<f64> = (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            line.draw_within(&mut scratch, tiles);
-            ms(t)
-        })
-        .collect();
-    let old = last + median(&old);
+    let mut scratch = Raster::new(w, h);
+    let mut old_draw = |shape: &VectorShape, clip: IRect, times: usize| {
+        let each: Vec<f64> = (0..times)
+            .map(|_| {
+                let t = Instant::now();
+                old_draw_within(shape, &mut scratch, clip);
+                ms(t)
+            })
+            .collect();
+        median(&each)
+    };
+    let old_fill = old_draw(&line, tiles, 5);
+    let old = last + old_fill;
+    // the slowest 5% of the last 300 samples (the old way drew the whole line at every sample:
+    // it failed this bound, a ratio of about 1)
+    let mut tail = each[n - 300..].to_vec();
+    tail.sort_by(f64::total_cmp);
+    let slow = tail[tail.len() * 95 / 100];
     let t = Instant::now();
     e.stroke_end();
     let end = ms(t);
-    println!(
-        "a pen sample (median): {first:.3} ms at the start, {last:.3} ms {n} samples on (most {most:.2} ms), the old way about {old:.3} ms; the end {end:.2} ms"
+    // (printed, not bounded: the two are too close to tell apart by a bound yet)
+    // what the end cost before: the line the layer now holds (the one fitted to the samples, with
+    // far fewer points than they were) filled the old way over its whole area (out to tiles), the
+    // median of 3 in the same run, so a loaded machine slows both alike
+    let kept = e
+        .current_drawing()
+        .and_then(|d| d.layers.iter().find_map(|l| l.vector.as_ref()))
+        .and_then(|v| v.shapes.last())
+        .cloned()
+        .expect("the line on the layer");
+    let (b, s) = (kept.bounds(), 64);
+    let area = IRect::new(
+        b.x0.div_euclid(s) * s,
+        b.y0.div_euclid(s) * s,
+        (b.x1 + s - 1).div_euclid(s) * s,
+        (b.y1 + s - 1).div_euclid(s) * s,
     );
-    // the eraser across the lines, for its numbers (its samples stamp only their own dabs)
+    let old_end = old_draw(&kept, area, 3);
+    println!(
+        "a pen sample (median): {first:.3} ms at the start, {last:.3} ms {n} samples on (slowest 5% {slow:.2} ms, most {most:.2} ms), the old way about {old:.3} ms; the end {end:.2} ms, the old fill of its area {old_end:.2} ms"
+    );
+    // the eraser across the lines (its samples stamp only their own dabs)
     e.tap_tool(Tool::Eraser);
     let cut: Vec<Vec2> = (0..600).map(|i| Vec2::new(300.0 + i as f32 * 2.0, 60.0 + i as f32 * 1.6)).collect();
     let (_, cut_sample, cut_most, cut_end) = timed(&mut e, &cut);
@@ -243,4 +349,5 @@ fn a_vector_lines_pen_samples_cost_the_same_however_long_it_gets() {
     assert!(last < bound, "{last:.3} ms a sample at the end against {first:.3} ms at the start");
     assert!(old > bound, "the old way would take only {old:.3} ms a sample at the end");
     assert!(last < 1.5, "{last:.3} ms a sample");
+    assert!(slow < old_fill / 3.0, "the slowest 5% of samples {slow:.2} ms against the old way's {old_fill:.2} ms");
 }
