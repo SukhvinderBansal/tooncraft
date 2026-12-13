@@ -320,6 +320,15 @@ impl DrawingLayer {
         }
     }
 
+    /// As [`DrawingLayer::redraw`], a vector layer's picture only within `area` (canvas pixels):
+    /// the rest kept as it is.
+    pub fn redraw_within(&mut self, area: IRect) {
+        match &self.vector {
+            Some(art) => art.render_within(&mut self.pixels, area),
+            None => self.redraw(),
+        }
+    }
+
     /// Its picture made `width` × `height` (copied from a canvas of another size): what is painted
     /// stays where it was from the top left, not scaled, and a vector layer is drawn again.
     pub fn fit_canvas(&mut self, width: u32, height: u32) {

@@ -572,6 +572,30 @@ impl VectorArt {
         r
     }
 
+    /// Its picture drawn again on `target` within `area` (canvas pixels), `target` showing it as
+    /// it was everywhere else: the whole tiles `area` reaches cleared and the shapes reaching them
+    /// drawn there, the same pixels as [`VectorArt::render_reaching`] (a stroke's end changes a
+    /// part of a layer: drawing all its shapes again took longer the more it held).
+    pub fn render_within(&self, target: &mut Raster, area: IRect) {
+        let reach = target.reach();
+        let area = area.intersect(reach);
+        if area.is_empty() {
+            return;
+        }
+        let t = crate::raster::TILE as i32;
+        let (tx0, ty0) = (area.x0.div_euclid(t), area.y0.div_euclid(t));
+        let (tx1, ty1) = ((area.x1 - 1).div_euclid(t) + 1, (area.y1 - 1).div_euclid(t) + 1);
+        for ty in ty0..ty1 {
+            for tx in tx0..tx1 {
+                target.set_tile_at(tx, ty, None);
+            }
+        }
+        let clip = IRect::new(tx0 * t, ty0 * t, tx1 * t, ty1 * t).intersect(reach);
+        for s in self.shapes.iter().filter(|s| !s.bounds().intersect(clip).is_empty()) {
+            s.draw_within(target, clip);
+        }
+    }
+
     /// Whether the shapes reach past a canvas `width` × `height`.
     pub fn reaches_past(&self, width: u32, height: u32) -> bool {
         let b = self.bounds();

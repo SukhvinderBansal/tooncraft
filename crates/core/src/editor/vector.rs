@@ -205,23 +205,32 @@ impl VectorStroke {
 
     /// The stroke done: what it does to `art`. Returns whether anything changed.
     pub fn finish(&self, art: &mut VectorArt, merge: bool) -> bool {
+        self.finish_where(art, merge).is_some()
+    }
+
+    /// The stroke done: what it does to `art`, and where (canvas pixels) its picture may have
+    /// changed: the line made, the shapes a cut reached (a cut piece's points fitted again stay
+    /// within its tolerance of where they were), anywhere for a shape (it may merge with others).
+    /// None when nothing changed.
+    pub fn finish_where(&self, art: &mut VectorArt, merge: bool) -> Option<IRect> {
         match self.kind {
             VectorKind::Line => {
                 if self.points.is_empty() {
-                    return false;
+                    return None;
                 }
                 let mut shape = self.line(&[]);
                 let fitted = tools::line_points(&self.points, self.brush.vector_smoothing, self.brush.spacing);
                 shape.subpaths = vec![Subpath { points: fitted, closed: false }];
+                let area = shape.bounds();
                 tools::place(art, shape, self.behind, false);
-                true
+                Some(area)
             }
             VectorKind::Shape => match tools::traced_shape(&self.stamp, self.colour, self.brush.vector_smoothing) {
                 Some(shape) => {
                     tools::place(art, shape, self.behind, merge);
-                    true
+                    Some(IRect::new(-(1 << 30), -(1 << 30), 1 << 30, 1 << 30))
                 }
-                None => false,
+                None => None,
             },
             VectorKind::Erase => {
                 let tolerance = tools::outline_tolerance(self.brush.vector_smoothing);
@@ -230,9 +239,44 @@ impl VectorStroke {
                     .map(|r| tools::simplify_closed(r, tolerance))
                     .filter(|r| r.len() >= 3)
                     .collect();
-                tools::erase(art, &cut, tolerance)
+                let pad = tolerance.clamp(0.0, 1.0e4).ceil() as i32 + 2;
+                let grown = |r: IRect| IRect::new(r.x0 - pad, r.y0 - pad, r.x1 + pad, r.y1 + pad);
+                let (mut lo, mut hi) = (Vec2::new(f32::MAX, f32::MAX), Vec2::new(f32::MIN, f32::MIN));
+                for p in cut.iter().flatten() {
+                    (lo, hi) = (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)));
+                }
+                let clamp = |v: f32| v.clamp(-1.0e9, 1.0e9);
+                let reach = grown(IRect::new(
+                    clamp(lo.x).floor() as i32,
+                    clamp(lo.y).floor() as i32,
+                    clamp(hi.x).ceil() as i32,
+                    clamp(hi.y).ceil() as i32,
+                ));
+                let area = art
+                    .shapes
+                    .iter()
+                    .map(|s| s.bounds())
+                    .filter(|b| !b.intersect(reach).is_empty())
+                    .fold(IRect::EMPTY, IRect::union);
+                tools::erase(art, &cut, tolerance).then(|| grown(area))
             }
         }
+    }
+
+    /// The tiles (canvas pixels) of `layer` the stroke's preview changed: those no longer the
+    /// picture's from before the stroke.
+    pub fn shown_area(&self, layer: &Raster) -> IRect {
+        let reach = self.base.reach().union(layer.reach());
+        let t = TILE as i32;
+        let mut area = IRect::EMPTY;
+        for ty in reach.y0.div_euclid(t)..=(reach.y1 - 1).div_euclid(t) {
+            for tx in reach.x0.div_euclid(t)..=(reach.x1 - 1).div_euclid(t) {
+                if layer.tile_version_at(tx, ty) != self.base.tile_version_at(tx, ty) {
+                    area = area.union(IRect::new(tx * t, ty * t, (tx + 1) * t, (ty + 1) * t));
+                }
+            }
+        }
+        area
     }
 }
 
@@ -465,6 +509,10 @@ mod line_tests;
 #[cfg(test)]
 #[path = "vector_erase_tests.rs"]
 mod erase_tests;
+
+#[cfg(test)]
+#[path = "vector_speed_tests.rs"]
+mod speed_tests;
 
 #[cfg(test)]
 mod tests {

@@ -5,6 +5,7 @@
 use crate::editor::Step;
 use tooncraft_engine::brush::{LineCap, LineJoin};
 use tooncraft_engine::colour::Rgba;
+use tooncraft_engine::geom::IRect;
 use tooncraft_engine::keyframes::{KeyValue, Keyframes};
 use tooncraft_engine::project::DrawingLayer;
 use tooncraft_engine::vector::path_layer::{self, PathArt};
@@ -150,10 +151,14 @@ pub(super) fn finish_vector_stroke(
 ) -> bool {
     let erasing = v.kind == VectorKind::Erase;
     let Some(l) = d.layers.get_mut(i) else { return false };
-    if let Some(art) = l.vector.as_mut() {
-        let changed = v.finish(art, merge);
-        l.redraw();
-        return changed;
+    if l.vector.is_some() {
+        // drawn again only where the stroke's preview showed and what it changed lies (the whole
+        // layer drawn again held each stroke's end up longer the more lines it had: #82)
+        let shown = v.shown_area(&l.pixels);
+        let Some(art) = l.vector.as_mut() else { return false };
+        let changed = v.finish_where(art, merge);
+        l.redraw_within(changed.unwrap_or(IRect::EMPTY).union(shown));
+        return changed.is_some();
     }
     let is_path = l.is_path();
     let targets: Vec<usize> = if erasing && is_path {
