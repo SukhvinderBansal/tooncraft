@@ -334,3 +334,112 @@ fn a_long_press_takes_no_pipette_up_while_cropping() {
     e.end_crop();
     assert!(e.long_press_allowed());
 }
+
+/// The box round the dark pixels of the open frame, drawn as an export draws it.
+fn dark_box(e: &Editor) -> Option<IRect> {
+    use tooncraft_engine::export::render::{Resampling, frame};
+    let (w, h) = e.canvas_size();
+    let rgba = frame(e.clip().unwrap(), &e.project.file, e.frame(), (w, h), w, h, Resampling::Standard, 4096);
+    let mut b: Option<IRect> = None;
+    for (i, px) in rgba.chunks(4).enumerate() {
+        if px[3] > 128 && px[0] < 128 {
+            let (x, y) = ((i as u32 % w) as i32, (i as u32 / w) as i32);
+            let r = b.unwrap_or(IRect::new(x, y, x + 1, y + 1));
+            b = Some(IRect::new(r.x0.min(x), r.y0.min(y), r.x1.max(x + 1), r.y1.max(y + 1)));
+        }
+    }
+    b
+}
+
+/// Where row `name`'s first drawing's first layer puts its origin at the current frame.
+fn origin_of(e: &Editor, name: &str) -> Vec2 {
+    let c = e.clip().unwrap();
+    let row = c.layers.iter().find(|r| r.name == name).unwrap();
+    let d = &row.drawings[0];
+    let local = i64::from(e.frame()) - i64::from(d.start);
+    row.world_of(&d.layers[0], e.frame(), local, c.fps, true).apply(Vec2::ZERO)
+}
+
+#[test]
+fn a_rig_in_the_transform_hierarchy_stays_where_it_shows_through_a_crop_and_its_tools_work_after() {
+    use crate::editor::hierarchy::HierarchyDrop;
+    use tooncraft_engine::easing::Easing;
+    use tooncraft_engine::keyframes::{KeyValue, POINT, POSITION};
+    // "Layer 1" (the white block over frames 1–10) and "Arm" (a black bar at 200..240 × 150..170),
+    // which follows transform layer "Transform" at (150, 120), keyed 40 to the right by frame 10
+    let mut p = Project::new("t", 400, 300, 12);
+    let mut d = p.new_drawing(1, 10);
+    d.layers[0].pixels.paste(100, 100, 100, 100, &[255; 100 * 100 * 4]);
+    p.scenes[0].layers[0].drawings = vec![d];
+    let mut arm = p.new_animation_layer("Arm");
+    let mut d = p.new_drawing(1, 10);
+    d.layers[0].pixels.paste(200, 150, 40, 20, &[0, 0, 0, 255].repeat(40 * 20));
+    arm.drawings = vec![d];
+    p.scenes[0].layers.insert(0, arm);
+    let mut e = Editor::new(p);
+    e.set_viewport(Viewport { width: 500.0, height: 400.0, density: 1.0, insets: [0.0; 4] });
+    e.view = View::from_affine(Affine::IDENTITY);
+    e.select_layer(0);
+    assert!(e.add_transform_layer());
+    let id = |e: &Editor, name: &str| e.clip().unwrap().layers.iter().find(|r| r.name == name).unwrap().id;
+    let (t, arm, plain) = (id(&e, "Transform"), id(&e, "Arm"), id(&e, "Layer 1"));
+    {
+        let c = e.clip_mut().unwrap();
+        let row = c.layers.iter_mut().find(|r| r.id == t).unwrap();
+        row.transform.position = Vec2::new(150.0, 120.0);
+        let ch = row.keyframes.channel_mut(POSITION, POINT).unwrap();
+        for (f, x) in [(0, 150.0), (9, 190.0)] {
+            let at = Vec2::new(x, 120.0);
+            ch.set(f, KeyValue::Point { at, inward: Vec2::ZERO, outward: Vec2::ZERO }, &Easing::default());
+        }
+        c.settle_groups();
+    }
+    assert!(e.hierarchy_drop(t, HierarchyDrop::Root));
+    assert!(e.hierarchy_drop(arm, HierarchyDrop::Into { id: t }));
+    assert_eq!(dark_box(&e), Some(IRect::new(200, 150, 240, 170)));
+    e.go_to_frame(10);
+    assert_eq!(dark_box(&e), Some(IRect::new(240, 150, 280, 170)));
+    e.go_to_frame(1);
+    // cropped to 300 × 220 from (50, 40): at every frame the bar shows where the window showed it
+    e.start_crop();
+    assert!(e.set_crop(win(50, 40, 300, 220), true));
+    assert!(e.apply_crop());
+    assert_eq!(e.canvas_size(), (300, 220));
+    let shown = |e: &mut Editor, frame: u32| {
+        e.go_to_frame(frame);
+        dark_box(e)
+    };
+    assert_eq!(shown(&mut e, 1), Some(IRect::new(150, 110, 190, 130)));
+    assert_eq!(shown(&mut e, 10), Some(IRect::new(190, 110, 230, 130)));
+    assert_eq!(shown(&mut e, 1), Some(IRect::new(150, 110, 190, 130)));
+    // the transform layer's box (120 square round its place) where the window showed it too
+    let row = e.clip().unwrap().layers.iter().position(|r| r.id == t).unwrap();
+    e.select_layer(row);
+    e.tap_tool(Tool::Pointer);
+    e.set_transform_snapping(false);
+    let g = e.transform_gizmo().unwrap();
+    let canvas = |g: &crate::editor::transform::GizmoPoint| e.view().screen_to_canvas(Vec2::new(g.x, g.y)).unwrap();
+    let (c0, c2) = (canvas(&g.corners[0]), canvas(&g.corners[2]));
+    assert!(
+        (c0 - Vec2::new(40.0, 20.0)).length() < 1e-2 && (c2 - Vec2::new(160.0, 140.0)).length() < 1e-2,
+        "{c0:?} {c2:?}"
+    );
+    // dragged 30 across and 10 down inside its box (clear of its handles and its path's keys):
+    // the bar follows it
+    let (a, b) = (screen(&e, 70.0, 110.0), screen(&e, 100.0, 120.0));
+    assert!(e.stroke_begin(a, 1.0));
+    e.stroke_to(a.lerp(b, 0.5), 1.0);
+    e.stroke_to(b, 1.0);
+    e.stroke_end();
+    assert_eq!(dark_box(&e), Some(IRect::new(180, 120, 220, 140)));
+    // the popover: "Layer 1" put under it stays where it shows, and so does the bar taken out
+    let before = origin_of(&e, "Layer 1");
+    assert!(e.hierarchy_drop(plain, HierarchyDrop::Into { id: t }));
+    assert!((origin_of(&e, "Layer 1") - before).length() < 1e-3);
+    assert!(e.hierarchy_drop(arm, HierarchyDrop::Remove));
+    assert_eq!(dark_box(&e), Some(IRect::new(180, 120, 220, 140)));
+    // undone back to before the crop: the canvas and the bar as they were
+    assert!(e.undo() && e.undo() && e.undo() && e.undo());
+    assert_eq!(e.canvas_size(), (400, 300));
+    assert_eq!(dark_box(&e), Some(IRect::new(200, 150, 240, 170)));
+}

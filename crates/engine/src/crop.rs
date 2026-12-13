@@ -8,19 +8,26 @@
 //! offset, their position keys with them; a picture's transform takes the move its pixels made
 //! (its pivot moving with them) so it shows where it did.
 //!
+//! In the transform hierarchy a root is at the top of the clip, wherever it sits in the list. A
+//! row following a group of rows, the camera, a transform layer or a drawing of shapes, paths or
+//! text stays where that parent puts it (the parent took the move, or had none to take); a row
+//! following a picture is at the top of that picture's space, which moved with its pixels, so it
+//! moves by the offset too.
+//!
 //! The points effects keep follow what moved in their space, each with its keys. A mesh's points
 //! are in a layer's own space (they move with a picture's pixels) or, for a group of layers, a
 //! row or a group of rows, on the canvas (they move by the offset). The bones with no parent are
 //! in their host's own space: they move with a picture's pixels and with what a top-level row
 //! shows (it has no transform of its own to take the move); where a transform took the move
-//! (groups, shapes, text, rows inside a group of rows) they stay. A warp's and a perspective's
-//! points are fractions of the box round what they bend, so they follow it as they are.
+//! (groups, shapes, text, rows inside a group of rows or following a moved parent) they stay. A
+//! warp's and a perspective's points are fractions of the box round what they bend, so they
+//! follow it as they are.
 
 use crate::bones::Bones;
 use crate::effects::{Effect, EffectKind, mesh};
 use crate::geom::Vec2;
 use crate::keyframes::{self, KeyValue, Keyframes};
-use crate::project::{Clip, DrawingLayer};
+use crate::project::{AnimationLayer, Clip, DrawingLayer};
 use crate::raster::Raster;
 use crate::transform::Transform;
 
@@ -148,7 +155,50 @@ fn painted(l: &DrawingLayer) -> bool {
         && l.audio.is_none()
 }
 
-/// Crops one drawing layer to window `w`; `top`: it sits at the top of the clip (in no group).
+/// Whether row `row` of `clip` is placed in a space that moves with the window, so that its own
+/// place (for a row of drawings, its layers' at the top of their drawings) moves by the window's
+/// offset: the canvas, for a row at the top of the clip that the transform hierarchy doesn't
+/// reach and for a root of the hierarchy (wherever it sits in the list); a picture, for a row
+/// following a row of drawings in the hierarchy (the pixels it follows moved with the window).
+/// What a group of rows, the camera or a transform layer passes on stays (its own place took the
+/// move), as does what shapes, paths or text pass on (drawn again where they were).
+fn on_moving_space(clip: &Clip, row: &AnimationLayer) -> bool {
+    let h = &clip.hierarchy;
+    if !h.contains(row.id) {
+        return row.depth == 0;
+    }
+    // what it follows, the nearest first (a row the clip lacks passes nothing on, nor does a row
+    // of drawings with no layer to follow)
+    for id in h.ancestors(row.id).into_iter().rev() {
+        let Some(p) = clip.layers.iter().find(|r| r.id == id) else { continue };
+        if p.group.is_some() || p.camera.is_some() || p.transform_layer.is_some() {
+            return false;
+        }
+        if let Some(pictures) = passes_pictures(p) {
+            return pictures;
+        }
+    }
+    true
+}
+
+/// Whether row of drawings `row` passes pictures on to the rows following it in the transform
+/// hierarchy: its drawings' bottom top-level layers (what those rows follow) are painted over as
+/// many of its frames as not, or more; none when it has no such layer.
+fn passes_pictures(row: &AnimationLayer) -> Option<bool> {
+    let (mut pictures, mut others) = (0u64, 0u64);
+    for d in &row.drawings {
+        let Some(l) = d.layers.iter().rev().find(|l| l.depth == 0) else { continue };
+        if painted(l) {
+            pictures += u64::from(d.length);
+        } else {
+            others += u64::from(d.length);
+        }
+    }
+    (pictures + others > 0).then_some(pictures >= others)
+}
+
+/// Crops one drawing layer to window `w`; `top`: it sits in no group of layers and its row is
+/// placed in a space that moves with the window (see [`on_moving_space`]).
 fn crop_layer(l: &mut DrawingLayer, w: Window, top: bool) {
     let d = w.offset();
     if l.audio.is_some() {
@@ -187,18 +237,17 @@ fn crop_layer(l: &mut DrawingLayer, w: Window, top: bool) {
 pub fn crop_clip(clip: &mut Clip, w: Window) {
     let w = w.clamped();
     let d = w.offset();
-    for row in &mut clip.layers {
-        let top_row = row.depth == 0 && row.followed.is_none();
+    let moving: Vec<bool> = clip.layers.iter().map(|r| on_moving_space(clip, r)).collect();
+    for (row, moving) in clip.layers.iter_mut().zip(moving) {
         let placed = row.group.is_some() || row.camera.is_some() || row.transform_layer.is_some();
-        if top_row && placed {
+        if moving && placed {
             move_position(&mut row.transform, &mut row.keyframes, Vec2::ZERO - d);
         }
-        // a row's (or group's) mesh is on the canvas; a top-level row's space is the canvas's
-        move_points(&mut row.effects, Vec2::ZERO - d, Points { meshes: true, bones: top_row && !placed });
+        // a row's (or group's) mesh is on the canvas; a row's bones are in the space it is placed in
+        move_points(&mut row.effects, Vec2::ZERO - d, Points { meshes: true, bones: moving && !placed });
         for drawing in &mut row.drawings {
             for l in &mut drawing.layers {
-                let top = top_row && l.depth == 0;
-                crop_layer(l, w, top);
+                crop_layer(l, w, moving && l.depth == 0);
             }
         }
     }
@@ -213,9 +262,11 @@ mod tests {
     use crate::distort::{Perspective, Warp};
     use crate::easing::Easing;
     use crate::effects::{BONES, MESH, PERSPECTIVE, WARP};
+    use crate::geom::Affine;
     use crate::keyframes::FLOAT;
     use crate::project::{AnimationLayer, Id, Project};
     use crate::projfile::write_render as render_frame;
+    use crate::vector::{VectorArt, VectorShape};
 
     /// The pixel at `x`, `y` of a straight RGBA picture `w` wide.
     fn at(px: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
@@ -551,6 +602,176 @@ mod tests {
         // drawn, it is what the window showed of the frame before
         let after = render_frame(&cropped, &cropped.scenes[0], 1, win.width, win.height);
         assert_eq!(off(&after, &window(&before, (200, 160), win), win, (200, 160)), 0);
+    }
+
+    /// Keys a place (on the position's point channel) and a turn at `frame` (from 0).
+    fn key_place(keys: &mut Keyframes, frame: i64, at: Vec2, turn: f32) {
+        if let Some(c) = keys.channel_mut(keyframes::POSITION, keyframes::POINT) {
+            c.set(frame, KeyValue::Point { at, inward: Vec2::ZERO, outward: Vec2::ZERO }, &Easing::default());
+        }
+        key(keys, keyframes::ROTATION, frame, turn);
+    }
+
+    /// A row named `name` holding one drawing over frames 1–11 whose layer has a ramp over `[x, y,
+    /// width, height]` (its own pixels) and the transform `t`.
+    fn ramp_row(p: &mut Project, name: &str, [x, y, w, h]: [i32; 4], t: Transform) -> AnimationLayer {
+        let mut r = p.new_animation_layer(name);
+        r.drawings = vec![p.new_drawing(1, 11)];
+        let l = &mut r.drawings[0].layers[0];
+        ramp(&mut l.pixels, x, y, w as u32, h as u32);
+        l.transform = t;
+        r
+    }
+
+    fn turned(position: (f32, f32), rotation: f32, pivot: (f32, f32)) -> Transform {
+        Transform {
+            position: Vec2::new(position.0, position.1),
+            rotation,
+            pivot: Some(Vec2::new(pivot.0, pivot.1)),
+            auto_pivot: false,
+            ..Transform::default()
+        }
+    }
+
+    fn moved(x: f32, y: f32) -> Transform {
+        Transform { position: Vec2::new(x, y), ..Transform::default() }
+    }
+
+    /// A 200 × 160 project (no paper) rigged in the transform hierarchy, drawn over frames 1–11:
+    /// transform layer "T" (a root: turned, scaled, its place and turn keyed) carries "Arm" (a
+    /// ramp on a moved layer, a rig of its own), which carries "Hand" (a ramp on a layer turned
+    /// about its pivot, a rig of its own); "T2" (a transform layer under T, turned back) carries
+    /// "Leaf"; T carries "Shape" (vector shapes) too. "Body" (a root row of drawings) carries
+    /// "Tail" (a ramp on a turned layer); "Folder" (a root group of rows, moved) holds "Inner",
+    /// which follows it; the camera is a root. "Layer 1" follows nothing.
+    fn hierarchy_rig() -> Project {
+        let mut p = Project::new("Rig", 200, 160, 24);
+        p.scenes[0].background = Rgba::TRANSPARENT;
+        let mut plain = ramp_row(&mut p, "Layer 1", [150, 10, 40, 20], Transform::default());
+        plain.id = p.scenes[0].layers[0].id;
+        let mut t = p.new_transform_row((200, 160));
+        t.name = "T".into();
+        t.transform = Transform { scale: Vec2::new(1.1, 0.9), ..turned((60.0, 50.0), 0.2, (0.0, 0.0)) };
+        key_place(&mut t.keyframes, 0, Vec2::new(60.0, 50.0), 0.2);
+        key_place(&mut t.keyframes, 10, Vec2::new(80.0, 55.0), 0.35);
+        let mut arm = ramp_row(&mut p, "Arm", [40, 30, 50, 16], moved(-40.0, -30.0));
+        arm.effects.push(rig_effect(p.new_id(), Vec2::new(0.0, 8.0)));
+        let mut hand = ramp_row(&mut p, "Hand", [55, 40, 20, 20], turned((50.0, 40.0), 0.3, (60.0, 50.0)));
+        hand.effects.push(rig_effect(p.new_id(), Vec2::new(45.0, 40.0)));
+        let mut t2 = p.new_transform_row((200, 160));
+        t2.name = "T2".into();
+        t2.transform = turned((30.0, 20.0), -0.2, (0.0, 0.0));
+        let leaf = ramp_row(&mut p, "Leaf", [90, 70, 30, 20], moved(-80.0, -60.0));
+        let mut shape = p.new_animation_layer("Shape");
+        shape.drawings = vec![p.new_drawing(1, 11)];
+        {
+            let mut l = p.new_vector_layer("Shape");
+            let quad = vec![Vec2::new(10.0, 40.0), Vec2::new(40.0, 40.0), Vec2::new(40.0, 60.0), Vec2::new(10.0, 60.0)];
+            l.vector = Some(VectorArt { shapes: vec![VectorShape::filled(&[quad], Rgba::from_rgb_hex(0x1E64C8))] });
+            l.redraw();
+            shape.drawings[0].layers = vec![l];
+        }
+        let body = ramp_row(&mut p, "Body", [130, 100, 40, 30], Transform::default());
+        let tail = ramp_row(&mut p, "Tail", [110, 20, 30, 20], turned((125.0, 35.0), 0.15, (125.0, 30.0)));
+        let mut folder = p.new_row_group("Folder");
+        folder.transform.position = Vec2::new(10.0, 5.0);
+        let mut inner = ramp_row(&mut p, "Inner", [30, 100, 30, 20], Transform::default());
+        inner.depth = 1;
+        let camera = p.new_camera_row((200, 160));
+        let roots = [t.id, body.id, folder.id, camera.id];
+        let links =
+            [(arm.id, t.id), (t2.id, t.id), (shape.id, t.id), (hand.id, arm.id), (leaf.id, t2.id), (tail.id, body.id)];
+        let clip = &mut p.scenes[0];
+        clip.layers = vec![t, arm, hand, t2, leaf, shape, body, tail, folder, inner, camera, plain];
+        for (i, root) in roots.into_iter().enumerate() {
+            clip.hierarchy.add(root, None, i);
+        }
+        for (child, parent) in links {
+            clip.hierarchy.add(child, Some(parent), usize::MAX);
+        }
+        clip.settle_groups();
+        p
+    }
+
+    /// Frame `frame` of `p`'s scene drawn on its canvas (`w` × `h`), its camera left out (with one,
+    /// a scene shows what the camera frames).
+    fn drawn(p: &Project, frame: u32, w: u32, h: u32) -> Vec<u8> {
+        let mut q = p.clone();
+        q.scenes[0].layers.retain(|r| !r.is_camera());
+        render_frame(&q, &q.scenes[0], frame, w, h)
+    }
+
+    #[test]
+    fn rows_in_the_transform_hierarchy_show_where_they_did_in_the_window() {
+        let p = hierarchy_rig();
+        let frames = [1, 6, 11];
+        let before: Vec<Vec<u8>> = frames.iter().map(|&f| drawn(&p, f, 200, 160)).collect();
+        let row = |p: &Project, name: &str| p.scenes[0].layers.iter().position(|r| r.name == name).unwrap();
+        // the transform layers' and the camera's maps to the canvas (where the transform tool
+        // shows their boxes and what they carry)
+        let maps = |p: &Project, f: u32| -> Vec<Affine> {
+            let rows = &p.scenes[0].layers;
+            let mut out = vec![rows[row(p, "Camera")].camera_matrix_at(f, 24, false)];
+            out.extend(["T", "T2"].map(|n| rows[row(p, n)].transform_layer_matrix_at(f, 24, false)));
+            out
+        };
+        let mut trouble = Vec::new();
+        // shrunk and moved, grown past every side, moved only
+        for win in [
+            Window { x: 25, y: 15, width: 150, height: 120 },
+            Window { x: -20, y: -10, width: 240, height: 190 },
+            Window { x: 12, y: -8, width: 200, height: 160 },
+        ] {
+            let mut cropped = p.clone();
+            crop_clip(&mut cropped.scenes[0], win);
+            (cropped.width, cropped.height) = (win.width, win.height);
+            let d = Affine::translate(Vec2::new(-win.x as f32, -win.y as f32));
+            for (k, &f) in frames.iter().enumerate() {
+                let after = drawn(&cropped, f, win.width, win.height);
+                let n = off(&after, &window(&before[k], (200, 160), win), win, (200, 160));
+                // (drawn over black)
+                let shown = after.chunks(4).filter(|px| px[..3].iter().any(|c| *c > 0)).count();
+                println!("{win:?} frame {f}: {n} channels off, {shown} pixels showing content");
+                if n > 0 || shown < 2000 {
+                    trouble.push(format!("{win:?} frame {f}: {n} channels off, {shown} pixels showing content"));
+                }
+                for (i, (a, b)) in maps(&cropped, f).iter().zip(maps(&p, f)).enumerate() {
+                    let want = b.then(d);
+                    let gap = [a.a - want.a, a.b - want.b, a.c - want.c, a.d - want.d, a.e - want.e, a.f - want.f];
+                    if gap.iter().any(|g| g.abs() > 1e-3) {
+                        trouble.push(format!("{win:?} frame {f}: map {i} is {a:?}, not {want:?}"));
+                    }
+                }
+            }
+        }
+        assert!(trouble.is_empty(), "{trouble:#?}");
+        // the places and pivots, cropped from (25, 15): the roots (T, its keys, the camera, the
+        // group of rows) moved by the offset; T2 and Arm, under T, kept their places (Arm's pivot
+        // went with its pixels); Hand and Tail, following pictures, moved with them
+        let mut c = p.clone();
+        crop_clip(&mut c.scenes[0], Window { x: 25, y: 15, width: 150, height: 120 });
+        let rows = &c.scenes[0].layers;
+        let get = |name: &str| &rows[row(&c, name)];
+        let layer = |name: &str| get(name).drawings[0].layers[0].transform;
+        let v = |x: f32, y: f32| Vec2::new(x, y);
+        assert_eq!(get("T").transform.position, v(35.0, 35.0));
+        let keys = get("T").keyframes.channel(keyframes::POSITION).unwrap();
+        let at: Vec<Vec2> = keys
+            .keys
+            .iter()
+            .filter_map(|k| if let KeyValue::Point { at, .. } = k.value { Some(at) } else { None })
+            .collect();
+        assert_eq!(at, [v(35.0, 35.0), v(55.0, 40.0)]);
+        assert_eq!((get("T2").transform.position, get("Folder").transform.position), (v(30.0, 20.0), v(-15.0, -10.0)));
+        let camera = |p: &Project| p.scenes[0].layers[row(p, "Camera")].transform.position;
+        assert_eq!(camera(&c), camera(&p) - v(25.0, 15.0));
+        assert_eq!((layer("Arm").position, layer("Arm").pivot), (v(-40.0, -30.0), Some(v(-25.0, -15.0))));
+        assert_eq!((layer("Hand").position, layer("Hand").pivot), (v(25.0, 25.0), Some(v(35.0, 35.0))));
+        assert_eq!((layer("Tail").position, layer("Tail").pivot), (v(100.0, 20.0), Some(v(100.0, 15.0))));
+        assert_eq!(layer("Body"), Transform::default(), "a picture that only moves keeps its transform");
+        // the rows' own rigs: Arm's (in T's space) stays, Hand's (in Arm's picture's) moves
+        let head = |name: &str| rig_of(&get(name).effects).unwrap().0.bones[0].position;
+        assert_eq!((head("Arm"), head("Hand")), (v(0.0, 8.0), v(20.0, 25.0)));
     }
 
     #[test]
