@@ -18,17 +18,22 @@ use super::scan::{FillRule, coverage};
 /// The line's points to a kept piece of its outline.
 const PIECE: usize = 16;
 
-/// A closed run of the outline, and the pixels it can touch.
+/// A closed run of the outline, the pixels it can touch, and for a piece the knots it goes round.
 #[derive(Clone, Debug)]
 struct Run {
     points: Vec<Vec2>,
     bounds: IRect,
+    span: Option<(usize, usize)>,
 }
 
 impl Run {
-    fn new(points: Vec<Vec2>) -> Run {
+    fn new(points: Vec<Vec2>, span: Option<(usize, usize)>) -> Run {
         let bounds = super::scan::bounds(std::slice::from_ref(&points));
-        Run { points, bounds }
+        Run { points, bounds, span }
+    }
+
+    fn near(&self, clip: IRect) -> bool {
+        !self.bounds.intersect(clip).is_empty()
     }
 }
 
@@ -81,13 +86,13 @@ impl LiveLine {
                 self.dirs.push(outline::dir(&[*a, *b]));
             }
             if self.knots.len() == 2 {
-                self.kept.push(Run::new(self.start_cap()));
+                self.kept.push(Run::new(self.start_cap(), None));
             }
             // a piece is kept once the knot after its end is in: the join there is known
             while self.knots.len() >= self.done + PIECE + 2 {
                 let (s, e) = (self.done, self.done + PIECE);
-                self.kept.push(Run::new(self.piece(s, e)));
-                self.kept.push(Run::new(self.join_at(e)));
+                self.kept.push(Run::new(self.piece(s, e), Some((s, e))));
+                self.kept.push(Run::new(self.join_at(e), None));
                 self.done = e;
             }
         }
@@ -148,19 +153,48 @@ impl LiveLine {
     }
 
     /// The closed runs that can wind round pixels within `clip` (all of them filled by the
-    /// non-zero rule make the line's outline there).
+    /// non-zero rule make the line's outline there). Pieces one after another near it go as one
+    /// run round all their knots, the joins between them as the whole outline makes them: their
+    /// square ends' edges would cancel, but cost the fill as much as the outline's own (a level
+    /// line's edges along it cost nothing).
     pub fn outlines_within(&self, clip: IRect) -> Vec<Vec<Vec2>> {
         let mut out = Vec::new();
         if !self.shows() || clip.is_empty() {
             return out;
         }
-        let near = |o: &Vec<Vec2>| !super::scan::bounds(std::slice::from_ref(o)).intersect(clip).is_empty();
+        let last = self.knots.len().saturating_sub(1);
         match self.knots.as_slice() {
             [] => {}
             [one] => out.push(outline::disc(one.at, one.radius)),
             _ => {
-                out.extend(self.kept.iter().filter(|r| !r.bounds.intersect(clip).is_empty()).map(|r| r.points.clone()));
-                out.extend([self.piece(self.done, self.knots.len() - 1), self.end_cap()].into_iter().filter(near));
+                // the kept runs and the piece not yet kept, in order along the line
+                let tail = Run::new(self.piece(self.done, last), Some((self.done, last)));
+                let runs: Vec<&Run> = self.kept.iter().chain(std::iter::once(&tail)).collect();
+                let near: Vec<bool> = runs.iter().map(|r| r.near(clip)).collect();
+                let piece_near = |i: usize| runs.get(i).is_some_and(|r| r.span.is_some()) && near.get(i) == Some(&true);
+                let mut stretch: Option<(usize, usize)> = None;
+                for (i, r) in runs.iter().enumerate() {
+                    match (r.span, near.get(i) == Some(&true)) {
+                        (Some((s, e)), true) => stretch = Some((stretch.map_or(s, |(s0, _)| s0), e)),
+                        (Some(_), false) => {
+                            if let Some((s, e)) = stretch.take() {
+                                out.push(self.piece(s, e));
+                            }
+                        }
+                        // a join between two pieces near is in their stretch's run
+                        (None, true) if !(i > 0 && piece_near(i - 1) && piece_near(i + 1)) => {
+                            out.push(r.points.clone());
+                        }
+                        (None, _) => {}
+                    }
+                }
+                if let Some((s, e)) = stretch {
+                    out.push(if (s, e) == (self.done, last) { tail.points } else { self.piece(s, e) });
+                }
+                let end = self.end_cap();
+                if !super::scan::bounds(std::slice::from_ref(&end)).intersect(clip).is_empty() {
+                    out.push(end);
+                }
             }
         }
         out
