@@ -77,11 +77,22 @@ pub fn may_open(name: &str, answered: &[&str]) -> Result<&'static Door, (&'stati
     }
 }
 
-/// What a door copy's store keeps: whose copy it is, for the log, and what its last utility made.
+/// What a door copy's store keeps: whose copy it is, for the log, what its last utility made (or
+/// the reply its last call holds), and how its package's assets are reached.
 pub trait DoorData: crate::utilities::UtilityData {
     /// The plugin's id.
     fn owner(&self) -> &str;
+
+    /// The file `path` of its package's `assets/`, if the package holds it: what `assets.read`
+    /// answers. None where the copy reaches no package.
+    fn asset(&self, path: &str) -> Option<Vec<u8>> {
+        let _ = path;
+        None
+    }
 }
+
+/// The most bytes of a method's name and arguments a door copy's `call` reads.
+const MOST_DOOR_ARGS: usize = 64 << 10;
 
 /// A door copy's whole data: the plugin's id, and what its last utility made.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -139,9 +150,10 @@ impl Default for Limits {
 }
 
 /// The interface's functions as a door copy has them, under each of its names: a door is called on
-/// the app's own paths, so it reaches nothing of the app's. `call` answers an error (of no
-/// bytes), `reply` and the pixel and mask functions nothing; `log` writes to the app's log; the
-/// utilities work as anywhere (they reach nothing of the app's either).
+/// the app's own paths, so it reaches nothing of the app's. `call` answers `assets.read` (its own
+/// package's files, as anywhere: [`DoorData::asset`]) and an error of no bytes to every other
+/// method; `reply` gives what that call holds; the pixel and mask functions answer nothing; `log`
+/// writes to the app's log; the utilities work as anywhere (they reach nothing of the app's either).
 pub fn link<T: DoorData>(linker: &mut Linker<T>) -> Result<(), Error> {
     for family in FAMILIES {
         let module = interface(family, abi::API);
@@ -152,8 +164,24 @@ pub fn link<T: DoorData>(linker: &mut Linker<T>) -> Result<(), Error> {
 }
 
 fn link_as<T: DoorData>(linker: &mut Linker<T>, module: &str) -> Result<(), Error> {
-    linker.func_wrap(module, "call", |_: Caller<'_, T>, _: i32, _: i32, _: i32, _: i32| -> i32 { -1 })?;
-    linker.func_wrap(module, "reply", |_: Caller<'_, T>, _: i32| -> i32 { 0 })?;
+    linker.func_wrap(
+        module,
+        "call",
+        |mut caller: Caller<'_, T>, method: i32, method_len: i32, at: i32, len: i32| {
+            let asked = read_from(&caller, method, method_len).zip(read_from(&caller, at, len));
+            let held = asked.and_then(|(method, args)| door_call(caller.data(), &method, &args));
+            let Some(reply) = held.filter(|reply| i32::try_from(reply.len()).is_ok()) else { return -1 };
+            let len = reply.len() as i32;
+            *caller.data_mut().answer() = reply;
+            len
+        },
+    )?;
+    linker.func_wrap(module, "reply", |mut caller: Caller<'_, T>, to: i32| -> i32 {
+        let held = std::mem::take(caller.data_mut().answer());
+        let memory = caller.get_export(abi::MEMORY).and_then(Extern::into_memory);
+        let (Some(memory), Ok(at), false) = (memory, usize::try_from(to), held.is_empty()) else { return 0 };
+        i32::from(memory.write(&mut caller, at, &held).is_ok())
+    })?;
     linker.func_wrap(
         module,
         "read_pixels",
@@ -182,6 +210,25 @@ fn link_as<T: DoorData>(linker: &mut Linker<T>, module: &str) -> Result<(), Erro
         }
     })?;
     Ok(())
+}
+
+/// The `len` bytes at `at` in a door copy's memory (none past [`MOST_DOOR_ARGS`]).
+fn read_from<T: DoorData>(caller: &Caller<'_, T>, at: i32, len: i32) -> Option<Vec<u8>> {
+    let (at, len) = (usize::try_from(at).ok()?, usize::try_from(len).ok()?);
+    let memory = caller.get_export(abi::MEMORY).and_then(Extern::into_memory)?;
+    let mut bytes = vec![0_u8; (len <= MOST_DOOR_ARGS).then_some(len)?];
+    memory.read(caller, at, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The reply a door copy's call of `method` with `args` (JSON) holds: `assets.read { path }` as
+/// anywhere (`{ "data" }`, base64); none (an error of no bytes) for any other, or an asset its
+/// package hasn't.
+fn door_call(data: &impl DoorData, method: &[u8], args: &[u8]) -> Option<Vec<u8>> {
+    (method == b"assets.read").then_some(())?;
+    let args: serde_json::Value = serde_json::from_slice(args).ok()?;
+    let bytes = data.asset(args.get("path")?.as_str()?)?;
+    Some(format!(r#"{{"data":"{}"}}"#, crate::text::base64_encode(&bytes)).into_bytes())
 }
 
 /// The copy of a plugin's code its doors go through.
@@ -496,6 +543,85 @@ mod tests {
                 DoorCopy::start(b"nonsense", Owner::default(), Limits::default(), &[]).err(),
                 Some(Stop::Damaged)
             );
+        }
+    }
+
+    /// A door copy's data whose package holds one asset, `brushes/tips.bin`.
+    struct Packaged(Owner);
+
+    impl crate::utilities::UtilityData for Packaged {
+        fn answer(&mut self) -> &mut Vec<u8> {
+            &mut self.0.answer
+        }
+    }
+
+    impl DoorData for Packaged {
+        fn owner(&self) -> &str {
+            &self.0.id
+        }
+
+        fn asset(&self, path: &str) -> Option<Vec<u8>> {
+            (path == "brushes/tips.bin").then(|| b"tips!".to_vec())
+        }
+    }
+
+    /// `assets.read` reaches the copy's own package (its reply as anywhere, read with `reply`);
+    /// every other method, an asset its package hasn't and a copy that reaches no package answer
+    /// an error of no bytes, and `reply` then gives nothing.
+    #[test]
+    fn a_copy_reads_its_own_package_s_assets_and_nothing_else() {
+        // `craft_<method>_<at>` calls `method` with `args` (written at `at`) and reads its reply
+        let call = |method: &str, args: &str, at: usize| {
+            format!(
+                r#"(func (export "craft_{name}_{at}") (result i32) (local i32)
+                    (local.set 0 (call $call (i32.const {at}) (i32.const {ml}) (i32.const {a}) (i32.const {al})))
+                    (drop (call $reply (i32.const 4000)))
+                    (local.get 0))
+                (data (i32.const {at}) "{method}")
+                (data (i32.const {a}) "{args}")"#,
+                name = method.replace('.', "_"),
+                ml = method.len(),
+                a = at + 100,
+                al = args.replace("\\\"", "\"").len(),
+            )
+        };
+        let text = format!(
+            r#"(module
+                (import "craft@1" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+                (import "craft@1" "reply" (func $reply (param i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "craft_alloc") (param i32) (result i32) (i32.const 1024))
+                (func (export "craft_start") (result i32) (i32.const 0))
+                (func (export "craft_message") (param i32 i32) (result i32) (i32.const 0))
+                {}
+                {}
+                {}
+                {})"#,
+            call("assets.read", r#"{\"path\":\"brushes/tips.bin\"}"#, 1000),
+            call("assets.read", r#"{\"path\":\"brushes/none.bin\"}"#, 1300),
+            call("storage.keys", "", 1600),
+            call("assets.list", r#"{\"path\":\"brushes/tips.bin\"}"#, 1900),
+        );
+        let bytes = wat::parse_str(&text).unwrap();
+        let reply = br#"{"data":"dGlwcyE="}"#;
+        for engine in engines() {
+            let kind = engine.kind();
+            let data = Packaged(Owner::new("jane.test"));
+            let mut copy = DoorCopy::start_on(&engine, &bytes, data, Limits::default(), &[]).unwrap();
+            let read = copy.func::<(), i32>("assets_read_1000").unwrap();
+            assert_eq!(copy.call(&read, (), 1_000_000), Ok(reply.len() as i32), "{kind:?}");
+            assert_eq!(copy.read(4000, reply.len()).as_deref(), Some(&reply[..]), "{kind:?}");
+            assert!(copy.write(4000, &[0; 32]));
+            for name in ["assets_read_1300", "storage_keys_1600", "assets_list_1900"] {
+                let refused = copy.func::<(), i32>(name).unwrap();
+                assert_eq!(copy.call(&refused, (), 1_000_000), Ok(-1), "{name} on {kind:?}");
+                assert_eq!(copy.read(4000, 4).as_deref(), Some(&[0; 4][..]), "{name}: no reply on {kind:?}");
+            }
+            // a copy that reaches no package reads none of it
+            let mut bare =
+                DoorCopy::start_on(&engine, &bytes, Owner::new("jane.test"), Limits::default(), &[]).unwrap();
+            let read = bare.func::<(), i32>("assets_read_1000").unwrap();
+            assert_eq!(bare.call(&read, (), 1_000_000), Ok(-1), "{kind:?}");
         }
     }
 
