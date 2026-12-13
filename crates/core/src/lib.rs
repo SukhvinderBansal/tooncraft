@@ -72,6 +72,7 @@ mod projects_import;
 pub mod psd_import;
 pub mod quick_guides;
 mod reorder_api;
+mod save_guard;
 mod selection_api;
 pub mod settings;
 mod settings_api;
@@ -1814,16 +1815,31 @@ impl Session {
         // one save at a time: a second waits for the first to end, then finds nothing changed
         let mut saving = self.shared.saving.lock();
         let started = Instant::now();
-        let (path, project, state, minutes, given) = {
+        let (path, project, state, minutes, given, counts, file_counts) = {
             let mut st = self.shared.state.lock();
             let Some(path) = st.file.clone() else { return Ok(None) };
             let now = (st.editor.project.clone(), st.editor.edit_state());
             if st.saved.as_ref() == Some(&now) {
                 return Ok(None);
             }
+            // never a project with nothing drawn over a file with drawings, unless the user emptied it
+            let counts = save_guard::Counts::of(&now.0);
+            let file_counts = st.saved.as_ref().map(|(p, _)| save_guard::Counts::of(p));
+            if let Some(refused) = save_guard::refused(counts, file_counts, st.editor.can_undo()) {
+                applog::work::told(
+                    "save",
+                    true,
+                    &format!(
+                        "the save was refused: {} now, the file {}",
+                        counts.line(),
+                        file_counts.map(|b| b.line()).unwrap_or_default()
+                    ),
+                );
+                return Err(refused);
+            }
             let given = std::mem::take(&mut st.editor.thumbnails_given);
             // the minutes since the last backup go with whatever else is saved (alone, they save nothing)
-            (path, now.0, now.1, st.backup.minutes, given)
+            (path, now.0, now.1, st.backup.minutes, given, counts, file_counts)
         };
         let held = started.elapsed();
         // thumbnails a project taken in came with: given to this save and those after (kept by
@@ -1845,6 +1861,8 @@ impl Session {
         let (fresh, drawn) = (packs.fresh(), packs.thumbnails().drawn());
         // (kept whether or not the file is written: they are what those pictures pack to)
         *saving = Some((path.clone(), packs));
+        // the file as the save before left it kept beside it: what an open falls back on
+        save_guard::keep_previous(&path, file_counts.is_none_or(|b| b.painted > 0));
         write_whole(&path, &bytes).map_err(|e| FileError::Io { reason: format!("{}: {e}", path.display()) })?;
         let packs = saving.as_mut().map(|(_, packs)| packs);
         let mut backed = 0;
@@ -1874,11 +1892,12 @@ impl Session {
             false,
             &format!(
                 "the project saved: {} KB in {} ms (the session held {} ms; {} pictures packed anew, {backed} backed by them; \
-                 {drawn} thumbnails drawn)",
+                 {drawn} thumbnails drawn; {})",
                 times.bytes / 1024,
                 times.whole.as_millis(),
                 times.held.as_millis(),
-                times.packed
+                times.packed,
+                counts.line()
             ),
         );
         Ok(Some(times))
@@ -3646,7 +3665,10 @@ impl Session {
             projfile::read_folder(at).map_err(FileError::from).map(|opened| (opened, None, 0))
         } else {
             let len = std::fs::metadata(at).map_or(0, |m| m.len());
-            read_project_within(at, self.memory_free())
+            let free = self.memory_free();
+            // a file that can't be read: the copy kept from the save before opens in its place
+            read_project_within(at, free)
+                .or_else(|e| save_guard::read_previous(at, &e, free).ok_or(e))
                 .map(|opened| (opened, Some(at.to_path_buf()), usize::try_from(len).unwrap_or(usize::MAX)))
         };
         let (opened, file, bytes) = read.inspect_err(|e| {
@@ -3657,6 +3679,7 @@ impl Session {
                 &format!("{what} couldn't be opened ({} ms): {why}", started.elapsed().as_millis()),
             );
         })?;
+        let counts = save_guard::Counts::of(&opened.project);
         let report = self.open_read(opened, file);
         // the current frame's pictures unpacked before the open is over: it shows whole at once
         let now = self.with(|st| st.editor.pictures_now());
@@ -3666,9 +3689,10 @@ impl Session {
             "open",
             false,
             &format!(
-                "{what} read in {} ms ({} KB; {shown} pictures unpacked for the first frame; pictures packed {} MB, unpacked {} MB of {} MB)",
+                "{what} read in {} ms ({} KB, {}; {shown} pictures unpacked for the first frame; pictures packed {} MB, unpacked {} MB of {} MB)",
                 started.elapsed().as_millis(),
                 bytes / 1024,
+                counts.line(),
                 tooncraft_engine::unpack::packed_bytes() >> 20,
                 tooncraft_engine::unpack::held_bytes() >> 20,
                 tooncraft_engine::unpack::limit() >> 20

@@ -358,11 +358,13 @@ mod tests {
         // the app killed: no close, no save of its own
         drop(s);
         let back = opened(&path);
-        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(painted(&back.timeline()), 2);
         assert_eq!(painted(&before), 2);
-        assert_eq!(left, [std::ffi::OsString::from("Walk.tsproj")]);
+        // the project, and the save before it kept beside it: nothing half written
+        assert_eq!(left, [std::ffi::OsString::from("Walk.tsproj"), std::ffi::OsString::from("Walk.tsproj.previous")]);
     }
 
     #[test]
@@ -410,7 +412,8 @@ mod tests {
         assert_eq!(wrote, [1; 6]);
         // the file holds every stroke, as the session has them
         assert!(pixels(&back) == pixels(&s));
-        assert_eq!(left, 1);
+        // the project and the save before it kept beside it: nothing half written
+        assert_eq!(left, 2);
     }
 
     /// Every file under `dir` a write left half made (beside the file it was for).

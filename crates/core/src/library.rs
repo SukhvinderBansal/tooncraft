@@ -463,7 +463,9 @@ fn shown(name: &str) -> bool {
 /// Takes `path` (a project file or a folder) away for good.
 fn delete_for_good(path: &Path) -> Result<(), FileError> {
     let gone = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
-    gone.map_err(|e| io(e, path))
+    gone.map_err(|e| io(e, path))?;
+    crate::save_guard::forget_previous(path);
+    Ok(())
 }
 
 fn is_project_file(name: &str) -> bool {
@@ -1334,6 +1336,7 @@ impl ProjectLibrary {
             st.rewrite(&path, &to, |p| p.name = name.clone())?;
             if to != path && !same_file_name(&to, &path) {
                 std::fs::remove_file(&path).map_err(|e| io(e, &path))?;
+                crate::save_guard::move_previous(&path, &to);
             }
             to
         };
