@@ -9,7 +9,9 @@
 //! Copied layers and rows are kept as they were, top first, a group with what is in it (once, when
 //! what is in it was selected too). Pasted, they come in again with new ids and their names, right
 //! above the selected layer or row beside it (never into a selected group: above it), in their
-//! order; neither is a fill reference any more. Pasted layers go into the current drawing (a new
+//! order; neither is a fill reference any more. A rig among them bound to a copied layer or row is
+//! bound to its copy (bones name what they are bound to by its name in the project's file, which a
+//! copy and another project name otherwise). Pasted layers go into the current drawing (a new
 //! drawing is made on an empty frame first), the top one selected and the transform tool picked;
 //! they need the selected row to be a plain row and unlocked. Pasted rows keep their drawings on
 //! their frames, the lowest of them selected; the drawing menu's Paste moves a pasted group of rows
@@ -34,11 +36,13 @@ use crate::editor::Step;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use tooncraft_engine::bones::rename_bindings;
 use tooncraft_engine::groups::{Nested, block_end};
 use tooncraft_engine::moves::retime_group;
 use tooncraft_engine::project::{AnimationLayer, Drawing, DrawingLayer, Id, Project};
+use tooncraft_engine::projfile::Kind;
 
-use super::groups::{LockedGroup, Refused, copy_layers, copy_rows};
+use super::groups::{LockedGroup, Refused, copy_layers_named, copy_rows_named, names_of, row_ids};
 use super::reorder::LayerList;
 use super::{Editor, Tool};
 
@@ -163,6 +167,16 @@ impl Editor {
         if let Some(p) = self.system_picture.as_mut() {
             p.1 = false;
         }
+        // what bones bound to the copied rows and layers name them, here
+        let ids: Vec<Id> = match &copied {
+            Copied::Layers(l) => l.iter().map(|l| l.id).collect(),
+            Copied::Drawings { drawings, .. } => {
+                drawings.iter().flat_map(|(_, d)| d.layers.iter().map(|l| l.id)).collect()
+            }
+            Copied::Rows(rows) => row_ids(rows).collect(),
+            Copied::Effects(_) | Copied::Keys(_) | Copied::Library(_) => Vec::new(),
+        };
+        self.clipboard_names = names_of(&self.project.file, ids.into_iter());
         self.clipboard = Some(copied);
         self.clipboard_stash = None;
         self.clipboard_links.clear();
@@ -454,6 +468,7 @@ impl Editor {
             return false;
         };
         let (w, h) = self.canvas_size();
+        let names = self.clipboard_names.clone();
         let mut pasted = None;
         let done = self.step(Step::LayersPasted, |e| {
             if e.current_drawing_index().is_none() {
@@ -469,7 +484,7 @@ impl Editor {
             let at = e.selected_drawing_layer().min(d.layers.len());
             let depth = d.layers.get(at).map_or(0, |l| l.depth);
             let taken = e.take_in_stash();
-            let mut copies = copy_layers(&mut e.project, &layers);
+            let mut copies = copy_layers_named(&mut e.project, &layers, &names);
             for l in &mut copies {
                 l.depth += depth;
                 l.fill_reference = false;
@@ -516,6 +531,7 @@ impl Editor {
     pub fn paste_rows(&mut self, retime: bool) -> bool {
         let Some(Copied::Rows(rows)) = self.clipboard.clone().filter(|_| self.can_paste_rows()) else { return false };
         let links = self.clipboard_links.clone();
+        let names = self.clipboard_names.clone();
         let (w, h) = self.canvas_size();
         self.step(Step::RowsPasted, |e| {
             let (at, frame) = (e.layer, e.frame);
@@ -526,7 +542,7 @@ impl Editor {
             };
             let scene_end = clip.length();
             let taken = e.take_in_stash();
-            let mut copies = copy_rows(&mut e.project, &rows);
+            let mut copies = copy_rows_named(&mut e.project, &rows, &names);
             // each copied row's record (a copied top with what is in it), and its copy
             let records: Vec<usize> = rows
                 .iter()
@@ -577,14 +593,35 @@ impl Editor {
     }
 
     /// Copies of `drawings` with new ids, each `shift` frames later, their pictures the canvas's
-    /// size, linked as [`relink`] links (`taken`: the stash's part taken in).
-    fn pasted_copies(&mut self, drawings: &[&Drawing], shift: i64, taken: Option<&HashMap<Id, Id>>) -> Vec<Drawing> {
+    /// size, linked as [`relink`] links (`taken`: the stash's part taken in); `names`: the
+    /// drawings' layers' file names in the project they were copied in (pasted, the clipboard's).
+    fn pasted_copies(
+        &mut self,
+        drawings: &[&Drawing],
+        shift: i64,
+        taken: Option<&HashMap<Id, Id>>,
+        names: Option<&HashMap<Id, String>>,
+    ) -> Vec<Drawing> {
         let (w, h) = self.canvas_size();
         drawings
             .iter()
             .map(|d| {
                 let mut copy = self.project.copy_drawing(d);
                 copy.start = (i64::from(d.start) + shift).clamp(1, i64::from(u32::MAX)) as u32;
+                // bones bound to the copied layers by their names where they were copied
+                if let Some(names) = names {
+                    let renamed: HashMap<String, String> = d
+                        .layers
+                        .iter()
+                        .zip(&copy.layers)
+                        .filter_map(|(o, c)| {
+                            Some((names.get(&o.id)?.clone(), self.project.file.uuid(Kind::Object, c.id)))
+                        })
+                        .collect();
+                    for l in &mut copy.layers {
+                        rename_bindings(&mut l.effects, &renamed);
+                    }
+                }
                 for l in &mut copy.layers {
                     l.fit_canvas(w, h);
                     relink(l, taken, &self.project);
@@ -603,6 +640,7 @@ impl Editor {
         }
         let Some(Copied::Drawings { rows, drawings }) = self.clipboard.clone() else { return false };
         let Some((first, span)) = span_of(drawings.iter().map(|(_, d)| d)) else { return false };
+        let names = self.clipboard_names.clone();
         self.step(Step::DrawingsPasted, |e| {
             let at = e.current_drawing().map_or(e.frame, |d| d.end().saturating_add(1));
             let Some(clip) = e.clip() else { return false };
@@ -629,7 +667,7 @@ impl Editor {
                 if mine.is_empty() {
                     continue;
                 }
-                let copies = e.pasted_copies(&mine, shift, taken.as_ref());
+                let copies = e.pasted_copies(&mine, shift, taken.as_ref(), Some(&names));
                 let scene = e.scene;
                 if let Some(r) = super::open_clip(&mut e.project, scene, e.entered.last().map(|x| x.clip))
                     .and_then(|c| c.layers.get_mut(row))
@@ -675,7 +713,7 @@ impl Editor {
                 let Some((first, span)) = span_of(mine.iter()) else { continue };
                 let at = first.saturating_add(span);
                 let refs: Vec<&Drawing> = mine.iter().collect();
-                let copies = e.pasted_copies(&refs, i64::from(span), None);
+                let copies = e.pasted_copies(&refs, i64::from(span), None, None);
                 let scene = e.scene;
                 if let Some(r) = super::open_clip(&mut e.project, scene, e.entered.last().map(|x| x.clip))
                     .and_then(|c| c.layers.get_mut(k))
@@ -1246,5 +1284,187 @@ mod tests {
         assert!(e.system_picture_first());
         e.note_system_picture(None);
         assert!(!e.system_picture_first());
+    }
+
+    use tooncraft_engine::projfile::Kind;
+
+    /// A rig of one bone down a bar from (45, 20), 60 long, bound to `bound` (file names), turned
+    /// 0.8 further at its first frame by its key.
+    fn bar_rig(p: &mut Project, bound: Vec<String>) -> tooncraft_engine::effects::Effect {
+        use std::f32::consts::FRAC_PI_2;
+        use tooncraft_engine::bones::{self, Bone, Bones};
+        use tooncraft_engine::easing::Easing;
+        use tooncraft_engine::effects::{self, Effect, EffectKind};
+        use tooncraft_engine::keyframes::{self, KeyValue};
+        let mut fx = Effect::new(p.new_id(), effects::BONES);
+        let mut bone = Bone::new("B1", bones::NONE, Vec2::new(45.0, 20.0));
+        bone.rotation = FRAC_PI_2;
+        bone.length = 60.0;
+        bone.bound_layers = bound;
+        fx.kind = EffectKind::Bones(Bones { bones: vec![bone], ..Bones::default() });
+        let turn = fx.keyframes.channel_mut(&bones::channel(bones::ROTATION, 0), keyframes::FLOAT).unwrap();
+        turn.set(0, KeyValue::Float(FRAC_PI_2 + 0.8), &Easing::default());
+        fx
+    }
+
+    /// A drawing over frames 1–2 whose layer holds a black bar at (40..50, 20..80).
+    fn bar_drawing(p: &mut Project) -> Drawing {
+        let mut d = p.new_drawing(1, 2);
+        d.layers[0].pixels.paste(40, 20, 10, 60, &[0, 0, 0, 255].repeat(600));
+        d
+    }
+
+    /// A `w` × `h` project whose only row, "Rig", holds the bar bent by a rig on the row whose bone
+    /// is bound to the bar's layer.
+    fn rigged_row(w: u32, h: u32) -> Project {
+        let mut p = Project::new("rig", w, h, 24);
+        let mut row = p.new_animation_layer("Rig");
+        let d = bar_drawing(&mut p);
+        let bar = p.file.uuid(Kind::Object, d.layers[0].id);
+        row.drawings = vec![d];
+        let fx = bar_rig(&mut p, vec![bar]);
+        row.effects.push(fx);
+        p.scenes[0].layers = vec![row];
+        p
+    }
+
+    /// As [`rigged_row`], the rig on a group of layers in the drawing holding the bar.
+    fn rigged_group(w: u32, h: u32) -> Project {
+        let mut p = Project::new("rig", w, h, 24);
+        let mut row = p.new_animation_layer("Rig");
+        let mut d = bar_drawing(&mut p);
+        let bar = p.file.uuid(Kind::Object, d.layers[0].id);
+        let mut group = p.new_layer_group("Arm");
+        let fx = bar_rig(&mut p, vec![bar]);
+        group.effects.push(fx);
+        d.layers[0].depth = 1;
+        d.layers.insert(0, group);
+        row.drawings = vec![d];
+        p.scenes[0].layers = vec![row];
+        p.scenes[0].settle_groups();
+        p
+    }
+
+    /// The box round the dark pixels row `id` alone shows at frame 1, drawn as an export draws it
+    /// (`[x0, y0, x1, y1]`).
+    fn shown_alone(e: &Editor, id: Id) -> Option<[u32; 4]> {
+        use tooncraft_engine::export::render::{Resampling, frame};
+        let mut clip = e.clip().unwrap().clone();
+        for r in &mut clip.layers {
+            r.visible = r.id == id;
+        }
+        let (w, h) = e.canvas_size();
+        let rgba = frame(&clip, &e.project.file, 1, (w, h), w, h, Resampling::Standard, 4096);
+        let mut b: Option<[u32; 4]> = None;
+        for (i, px) in rgba.chunks(4).enumerate() {
+            if px[3] > 128 && px[0] < 128 {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                let r = b.unwrap_or([x, y, x + 1, y + 1]);
+                b = Some([r[0].min(x), r[1].min(y), r[2].max(x + 1), r[3].max(y + 1)]);
+            }
+        }
+        b
+    }
+
+    /// Where the bar rests, unbent.
+    const REST: [u32; 4] = [40, 20, 50, 80];
+
+    /// The bar as its rig bends it in a fresh `rigged_row` (or `rigged_group`) project: well wider
+    /// than it rests.
+    fn bent(p: Project) -> Option<[u32; 4]> {
+        let e = Editor::new(p);
+        let b = shown_alone(&e, e.clip().unwrap().layers[0].id);
+        assert!(b.is_some_and(|b| b[2] - b[0] > 25 && b != REST), "the rig bends the bar: {b:?}");
+        println!("the bar bent: {b:?} (at rest {REST:?})");
+        b
+    }
+
+    /// The names the first bone of row `id`'s rig (on the row, else on its drawing's first layer)
+    /// is bound to, and the file name of the bar's layer of that row.
+    fn bound(e: &Editor, id: Id) -> (Vec<String>, String) {
+        let r = e.clip().unwrap().layers.iter().find(|r| r.id == id).unwrap();
+        let d = &r.drawings[0];
+        let effects = if r.effects.is_empty() { &d.layers[0].effects } else { &r.effects };
+        let rig = tooncraft_engine::bones::rig_of(effects).unwrap().0;
+        let bar = d.layers.iter().find(|l| !l.is_group() && !l.pixels.is_clear()).unwrap();
+        (rig.bones[0].bound_layers.clone(), e.project.file.uuid(Kind::Object, bar.id))
+    }
+
+    #[test]
+    fn a_rigged_row_pasted_or_duplicated_in_its_project_is_bent_by_its_own_bones() {
+        let want = bent(rigged_row(200, 160));
+        let mut e = Editor::new(rigged_row(200, 160));
+        let original = e.clip().unwrap().layers[0].id;
+        assert!(e.copy_rows(0));
+        assert!(e.paste_rows(false));
+        let pasted = e.clip().unwrap().layers[e.layer].id;
+        assert_ne!(pasted, original);
+        // bent as the original is, bound to its own bar (as the original stays bound to its)
+        assert_eq!((shown_alone(&e, pasted), shown_alone(&e, original)), (want, want));
+        let (names, bar) = bound(&e, pasted);
+        assert_eq!(names, vec![bar]);
+        let (names, bar) = bound(&e, original);
+        assert_eq!(names, vec![bar]);
+        // duplicated: the same
+        let row = e.clip().unwrap().layers.iter().position(|r| r.id == original).unwrap();
+        assert!(e.duplicate_layer(row));
+        let copy = e.clip().unwrap().layers[row].id;
+        assert_ne!(copy, original);
+        assert_eq!(shown_alone(&e, copy), want);
+    }
+
+    #[test]
+    fn a_rigged_row_pasted_into_another_project_of_any_size_is_bent_by_its_own_bones() {
+        let want = bent(rigged_row(200, 160));
+        let mut e = Editor::new(rigged_row(200, 160));
+        assert!(e.copy_rows(0));
+        // the same size, larger, smaller (the bar and its bend still on it)
+        for (w, h) in [(200, 160), (320, 240), (120, 100)] {
+            e.open(Project::new("other", w, h, 24), &EditState::default());
+            assert!(e.paste_rows(false));
+            let pasted = e.clip().unwrap().layers[e.layer].id;
+            assert_eq!(shown_alone(&e, pasted), want, "{w} × {h}");
+            let (names, bar) = bound(&e, pasted);
+            assert_eq!(names, vec![bar], "{w} × {h}");
+            // undone and redone, the same
+            assert!(e.undo() && e.redo());
+            assert_eq!(shown_alone(&e, pasted), want, "{w} × {h}, redone");
+        }
+    }
+
+    #[test]
+    fn rigged_layers_and_drawings_pasted_into_another_project_are_bent_by_their_own_bones() {
+        let want = bent(rigged_group(200, 160));
+        // the group of layers with the bar in it, copied by the Layers panel
+        let mut e = Editor::new(rigged_group(200, 160));
+        assert!(e.copy_layers(0));
+        e.open(Project::new("other", 320, 240, 24), &EditState::default());
+        assert!(e.paste_layers());
+        let row = e.clip().unwrap().layers[e.layer].id;
+        assert_eq!(shown_alone(&e, row), want);
+        let (names, bar) = bound_in_group(&e, row);
+        assert_eq!(names, vec![bar]);
+        // the drawing, copied by the drawing menu, into a smaller one
+        e.open(rigged_group(200, 160), &EditState::default());
+        assert!(e.copy_drawings());
+        let mut p = Project::new("small", 120, 100, 24);
+        p.scenes[0].layers[0].drawings.clear();
+        e.open(p, &EditState::default());
+        assert!(e.paste_drawings());
+        let row = e.clip().unwrap().layers[e.layer].id;
+        assert_eq!(shown_alone(&e, row), want);
+        let (names, bar) = bound_in_group(&e, row);
+        assert_eq!(names, vec![bar]);
+    }
+
+    /// The names the first bone of the rig on the first group of layers of row `id`'s first
+    /// drawing is bound to, and the file name of the bar's layer.
+    fn bound_in_group(e: &Editor, id: Id) -> (Vec<String>, String) {
+        let r = e.clip().unwrap().layers.iter().find(|r| r.id == id).unwrap();
+        let d = &r.drawings[0];
+        let group = d.layers.iter().find(|l| l.is_group()).unwrap();
+        let rig = tooncraft_engine::bones::rig_of(&group.effects).unwrap().0;
+        let bar = d.layers.iter().find(|l| !l.is_group() && !l.pixels.is_clear()).unwrap();
+        (rig.bones[0].bound_layers.clone(), e.project.file.uuid(Kind::Object, bar.id))
     }
 }

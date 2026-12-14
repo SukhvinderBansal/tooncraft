@@ -1300,14 +1300,20 @@ impl Project {
     }
 
     /// A copy of `drawing` with new ids (its pictures shared until either changes), its layers'
-    /// transparency unlocked.
+    /// transparency unlocked; its rigs bound to its layers bound to their copies instead.
     pub fn copy_drawing(&mut self, drawing: &Drawing) -> Drawing {
         let mut copy = drawing.clone();
         copy.id = self.new_id();
+        let mut renamed = std::collections::HashMap::new();
         for layer in &mut copy.layers {
+            let old = self.file.uuid(crate::projfile::Kind::Object, layer.id);
             layer.id = self.new_id();
+            renamed.insert(old, self.file.uuid(crate::projfile::Kind::Object, layer.id));
             layer.alpha_lock = false;
             self.renew_effects(&mut layer.effects);
+        }
+        for layer in &mut copy.layers {
+            crate::bones::rename_bindings(&mut layer.effects, &renamed);
         }
         copy
     }

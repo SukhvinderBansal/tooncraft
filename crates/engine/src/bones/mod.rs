@@ -9,6 +9,8 @@
 //! pixels. A bone with no parent is placed in the host layer's own space. Parents come before their
 //! children in the list.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value, json};
 
 use crate::effects::{Effect, EffectKind};
@@ -303,6 +305,23 @@ impl Bones {
                 return name;
             }
             n += 1;
+        }
+    }
+}
+
+/// Bones bound to layers name them by their file names: in the rigs among `effects`, each name
+/// `renamed` gives another for becomes that one (a copy's rig bound to what was copied with it,
+/// bound to those copies instead).
+pub fn rename_bindings(effects: &mut [Effect], renamed: &HashMap<String, String>) {
+    if renamed.is_empty() {
+        return;
+    }
+    for e in effects {
+        let EffectKind::Bones(rig) = &mut e.kind else { continue };
+        for u in rig.bones.iter_mut().flat_map(|b| b.bound_layers.iter_mut()) {
+            if let Some(new) = renamed.get(u.as_str()) {
+                u.clone_from(new);
+            }
         }
     }
 }

@@ -975,6 +975,9 @@ pub struct Editor {
     clipboard_stash: Option<clipboard::Stash>,
     /// Copied rows' parents in the transform hierarchy then (row, parent).
     clipboard_links: Vec<(Id, Id)>,
+    /// The copied rows' and layers' file names in the project they were copied in (what bones
+    /// bound to them name), by id.
+    clipboard_names: std::collections::HashMap<Id, String>,
     /// A press on a row of the Layers panel or the timeline, and the drag it may become.
     drag: Option<reorder::ListDrag>,
     /// A row swiped to the left whose actions show (or are going back), and what the last one
@@ -1301,6 +1304,7 @@ impl Editor {
             clipboard: None,
             clipboard_stash: None,
             clipboard_links: Vec::new(),
+            clipboard_names: std::collections::HashMap::new(),
             drag: None,
             reveals: Vec::new(),
             swipe_outcome: None,

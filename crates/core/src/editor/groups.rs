@@ -3,9 +3,12 @@
 //! unlocked first.
 
 use crate::editor::Step;
+use std::collections::HashMap;
+use tooncraft_engine::bones::rename_bindings;
 use tooncraft_engine::geom::Vec2;
 use tooncraft_engine::groups::{Group, Nested};
 use tooncraft_engine::project::{AnimationLayer, DrawingLayer, Id, Project};
+use tooncraft_engine::projfile::{FileIds, Kind};
 use tooncraft_engine::transform::Transform;
 
 use super::Editor;
@@ -26,28 +29,90 @@ pub(crate) fn place_new<T: Nested>(list: &[T], selected: usize) -> (usize, usize
     }
 }
 
-/// Copies of drawing layers (a group and what is in it), with new ids, their transparency unlocked.
+/// The file names `file` gives objects `ids` (what bones bound to them name), by id.
+pub(crate) fn names_of(file: &FileIds, ids: impl Iterator<Item = Id>) -> HashMap<Id, String> {
+    ids.map(|id| (id, file.uuid(Kind::Object, id))).collect()
+}
+
+/// The ids of rows `rows` and of their drawings' layers.
+pub(crate) fn row_ids(rows: &[AnimationLayer]) -> impl Iterator<Item = Id> + '_ {
+    rows.iter().flat_map(|r| std::iter::once(r.id).chain(r.drawings.iter().flat_map(|d| d.layers.iter().map(|l| l.id))))
+}
+
+/// Each original's file name (as `names` gives it) and its copy's (as `file` does), for the
+/// (original, copy) `pairs` named.
+fn renamed(file: &FileIds, names: &HashMap<Id, String>, pairs: &[(Id, Id)]) -> HashMap<String, String> {
+    pairs.iter().filter_map(|(o, c)| Some((names.get(o)?.clone(), file.uuid(Kind::Object, *c)))).collect()
+}
+
+/// Copies of drawing layers (a group and what is in it), with new ids, their transparency unlocked;
+/// a rig among them bound to one of them bound to its copy instead.
 pub(crate) fn copy_layers(p: &mut Project, layers: &[DrawingLayer]) -> Vec<DrawingLayer> {
-    layers
+    let names = names_of(&p.file, layers.iter().map(|l| l.id));
+    copy_layers_named(p, layers, &names)
+}
+
+/// As [`copy_layers`], the originals named as `names` gives (those of the project they were copied
+/// in).
+pub(crate) fn copy_layers_named(
+    p: &mut Project,
+    layers: &[DrawingLayer],
+    names: &HashMap<Id, String>,
+) -> Vec<DrawingLayer> {
+    let mut copies: Vec<DrawingLayer> = layers
         .iter()
         .map(|l| {
             let mut copy = DrawingLayer { id: p.new_id(), alpha_lock: false, ..l.clone() };
             p.renew_effects(&mut copy.effects);
             copy
         })
-        .collect()
+        .collect();
+    let pairs: Vec<(Id, Id)> = layers.iter().zip(&copies).map(|(o, c)| (o.id, c.id)).collect();
+    let renamed = renamed(&p.file, names, &pairs);
+    for c in &mut copies {
+        rename_bindings(&mut c.effects, &renamed);
+    }
+    copies
 }
 
-/// Copies of rows (a group and what is in it), their drawings too, with new ids.
+/// Copies of rows (a group and what is in it), their drawings too, with new ids; a rig among them
+/// bound to one of them or to a layer of their drawings bound to its copy instead.
 pub(crate) fn copy_rows(p: &mut Project, rows: &[AnimationLayer]) -> Vec<AnimationLayer> {
-    rows.iter()
+    let names = names_of(&p.file, row_ids(rows));
+    copy_rows_named(p, rows, &names)
+}
+
+/// As [`copy_rows`], the originals named as `names` gives (those of the project they were copied
+/// in).
+pub(crate) fn copy_rows_named(
+    p: &mut Project,
+    rows: &[AnimationLayer],
+    names: &HashMap<Id, String>,
+) -> Vec<AnimationLayer> {
+    let mut copies: Vec<AnimationLayer> = rows
+        .iter()
         .map(|r| {
             let drawings = r.drawings.iter().map(|d| p.copy_drawing(d)).collect();
             let mut copy = AnimationLayer { id: p.new_id(), drawings, ..r.clone() };
             p.renew_effects(&mut copy.effects);
             copy
         })
-        .collect()
+        .collect();
+    let mut pairs = Vec::new();
+    for (o, c) in rows.iter().zip(&copies) {
+        pairs.push((o.id, c.id));
+        for (od, cd) in o.drawings.iter().zip(&c.drawings) {
+            pairs.extend(od.layers.iter().zip(&cd.layers).map(|(a, b)| (a.id, b.id)));
+        }
+    }
+    let renamed = renamed(&p.file, names, &pairs);
+    for c in &mut copies {
+        rename_bindings(&mut c.effects, &renamed);
+        for l in c.drawings.iter_mut().flat_map(|d| d.layers.iter_mut()) {
+            rename_bindings(&mut l.effects, &renamed);
+        }
+    }
+    copies
 }
 
 /// A locked group a move would have left or joined, a locked or hidden row drawings were dragged
