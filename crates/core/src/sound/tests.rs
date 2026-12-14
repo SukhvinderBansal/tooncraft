@@ -19,29 +19,38 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.001
 }
 
+/// The deck rendering `frames` at time `now`, then its clock that much later (an output that hears
+/// what it is given as it is given, with no latency of its own).
+fn take(deck: &mut Deck, frames: usize, now: &mut f64) -> Vec<f32> {
+    let out = deck.render(frames, *now);
+    *now += frames as f64 / f64::from(deck.rate());
+    out
+}
+
 #[test]
 fn playing_starts_where_the_frame_is_and_runs_with_the_clock() {
     let mut deck = Deck::default();
     deck.set_output(48_000, 0.0);
     // frame 13 at 24 a second: half a second in
-    deck.play(vec![clock_piece()], 12.0 / 24.0, 0.0, 10.0, None, 1.0 / 24.0);
-    let out = deck.render(48_000);
+    deck.play(vec![clock_piece()], 12.0 / 24.0, 0.0, 10.0, None, 1.0 / 24.0, 1, 0.0);
+    let mut now = 0.0;
+    let out = take(&mut deck, 48_000, &mut now);
     assert_eq!(out.len(), 96_000);
     assert!(near(said(out[0]), 0.5), "{}", said(out[0]));
     assert!(near(said(out[1]), 0.5));
     assert!(near(said(out[2 * 24_000]), 1.0));
     // a second later the deck is at 1.5 s: frame 37's start, where the picture is then
     assert!(near(deck.position().unwrap(), 1.5));
-    assert!(near(said(deck.render(1)[0]), 1.5));
+    assert!(near(said(take(&mut deck, 1, &mut now)[0]), 1.5));
 }
 
 #[test]
 fn the_latency_starts_the_sound_that_much_ahead() {
     let mut deck = Deck::default();
     deck.set_output(44_100, 0.1);
-    deck.play(vec![clock_piece()], 0.5, 0.0, 10.0, None, 1.0 / 24.0);
+    deck.play(vec![clock_piece()], 0.5, 0.0, 10.0, None, 1.0 / 24.0, 1, 0.0);
     // heard 0.1 s from now, when the picture is at 0.6 s
-    assert!(near(said(deck.render(1)[0]), 0.6));
+    assert!(near(said(deck.render(1, 0.0)[0]), 0.6));
     assert_eq!(deck.rate(), 44_100);
 }
 
@@ -50,16 +59,17 @@ fn a_loop_wraps_on_the_sample_the_picture_wraps() {
     let mut deck = Deck::default();
     deck.set_output(48_000, 0.0);
     // frames 1 to 24 round and round
-    deck.play(vec![clock_piece()], 0.0, 0.0, 1.0, Some(LoopMode::Normal), 1.0 / 24.0);
-    let out = deck.render(72_000);
+    deck.play(vec![clock_piece()], 0.0, 0.0, 1.0, Some(LoopMode::Normal), 1.0 / 24.0, 1, 0.0);
+    let mut now = 0.0;
+    let out = take(&mut deck, 72_000, &mut now);
     // the last frame of the first pass, then the first of the next
     assert!(near(said(out[2 * 47_999]), 47_999.0 / 48_000.0));
     assert!(near(said(out[2 * 48_000]), 0.0));
     assert!(near(said(out[2 * 60_000]), 0.25));
     assert!(near(deck.position().unwrap(), 0.5));
     // started past the loop's end: in it, as the picture is
-    deck.play(vec![clock_piece()], 2.25, 0.0, 1.0, Some(LoopMode::Normal), 1.0 / 24.0);
-    assert!(near(said(deck.render(1)[0]), 0.25));
+    deck.play(vec![clock_piece()], 2.25, 0.0, 1.0, Some(LoopMode::Normal), 1.0 / 24.0, 2, now);
+    assert!(near(said(take(&mut deck, 1, &mut now)[0]), 0.25));
 }
 
 #[test]
@@ -67,8 +77,8 @@ fn back_and_forth_is_silent_on_the_way_back() {
     // ten frames a second over the first second: 1 to 10, back 9 to 1 (0.9 s), 2 to 10
     let mut deck = Deck::default();
     deck.set_output(8000, 0.0);
-    deck.play(vec![clock_piece()], 0.0, 0.0, 1.0, Some(LoopMode::Boomerang), 0.1);
-    let out = deck.render(20_000);
+    deck.play(vec![clock_piece()], 0.0, 0.0, 1.0, Some(LoopMode::Boomerang), 0.1, 1, 0.0);
+    let out = deck.render(20_000, 0.0);
     assert!(near(said(out[2 * 7999]), 0.999_875));
     assert!(out[2 * 8000..2 * 15_200].iter().all(|v| *v == 0.0));
     assert!(near(said(out[2 * 15_200]), 0.1));
@@ -79,12 +89,12 @@ fn back_and_forth_is_silent_on_the_way_back() {
 fn without_a_loop_it_stops_at_the_end() {
     let mut deck = Deck::default();
     deck.set_output(8000, 0.0);
-    deck.play(vec![clock_piece()], 0.75, 0.0, 1.0, None, 1.0 / 24.0);
-    let out = deck.render(4000);
+    deck.play(vec![clock_piece()], 0.75, 0.0, 1.0, None, 1.0 / 24.0, 1, 0.0);
+    let out = deck.render(4000, 0.0);
     assert!(near(said(out[2 * 1999]), 0.999_875));
     assert!(out[2 * 2000..].iter().all(|v| *v == 0.0));
     assert!(!deck.is_playing());
-    assert!(deck.render(10).iter().all(|v| *v == 0.0));
+    assert!(deck.render(10, 0.5).iter().all(|v| *v == 0.0));
 }
 
 #[test]
@@ -92,14 +102,75 @@ fn scrubbing_plays_one_frame_then_nothing() {
     let mut deck = Deck::default();
     deck.set_output(48_000, 0.0);
     deck.snippet(vec![clock_piece()], 2.0, 1.0 / 24.0);
-    let out = deck.render(4000);
+    let mut now = 0.0;
+    let out = take(&mut deck, 4000, &mut now);
     assert!(near(said(out[0]), 2.0));
     assert!(near(said(out[2 * 1999]), 2.0 + 1999.0 / 48_000.0));
     assert!(out[2 * 2000..].iter().all(|v| *v == 0.0));
     assert!(!deck.is_playing());
-    deck.play(vec![clock_piece()], 1.0, 0.0, 10.0, None, 1.0 / 24.0);
+    deck.play(vec![clock_piece()], 1.0, 0.0, 10.0, None, 1.0 / 24.0, 1, now);
     deck.stop();
-    assert!(deck.render(4).iter().all(|v| *v == 0.0));
+    assert!(take(&mut deck, 4, &mut now).iter().all(|v| *v == 0.0));
+}
+
+/// The device tells when a frame it was given is heard: the deck counts from it how much of a
+/// play has been heard, and starts a play ahead by the latency it shows (what is given now is heard
+/// that much later), not by the reckoning.
+#[test]
+fn the_device_says_when_its_frames_are_heard() {
+    let mut deck = Deck::default();
+    // reckoned: 50 ms
+    deck.set_output(48_000, 0.05);
+    assert!(deck.wants_told(0.0));
+    let mut now = 0.0;
+    take(&mut deck, 4800, &mut now);
+    // reckoned until told: what was given at 0 heard at 0.05
+    assert_eq!(deck.latency(0.1).map(|l| l.told), Some(false));
+    // the device: frame 2400 heard at 0.2 (150 ms from being given to being heard)
+    deck.presented(2400.0, 0.2, 0.1);
+    assert!(!deck.wants_told(0.1) && !deck.wants_told(0.59) && deck.wants_told(0.61));
+    let l = deck.latency(0.1).unwrap();
+    assert!(l.told && near(l.seconds, 0.15), "{l:?}");
+    // a play from 0.5 s pressed at 0.1: ahead by the 150 ms, its first frame given next
+    deck.play(vec![clock_piece()], 0.5, 0.0, 10.0, None, 1.0 / 24.0, 7, 0.1);
+    assert!(near(said(take(&mut deck, 480, &mut now)[0]), 0.65));
+    // nothing of it heard before its first frame is: 4800 at 0.25
+    assert_eq!(deck.heard(0.2), None);
+    let h = deck.heard(0.25 + 0.0001).unwrap();
+    assert_eq!(h.run, 7);
+    assert!(near(h.seconds, 0.15), "{h:?}");
+    // 10 ms of it heard: 0.16 s of the play, counted from its first frame as the picture is
+    assert!(near(deck.heard(0.26).unwrap().seconds, 0.16));
+    // past all it was given (no longer fed): not known
+    assert_eq!(deck.heard(0.4), None);
+    // a word on frames never given is left: at 0.26 all given has just been heard
+    deck.presented(1e9, 0.3, 0.3);
+    assert!(near(deck.latency(0.26).unwrap().seconds, 0.0));
+    // nothing to hear: the picture keeps its own time
+    deck.set_pieces(Vec::new());
+    assert_eq!(deck.heard(0.26), None);
+    // paused, scrubbed or a new output: nothing playing to follow
+    deck.set_pieces(vec![clock_piece()]);
+    assert!(deck.heard(0.26).is_some());
+    deck.stop();
+    assert_eq!(deck.heard(0.26), None);
+    deck.set_output(44_100, 0.05);
+    assert!(deck.latency(0.26).is_none() && deck.wants_told(0.26));
+}
+
+/// Told nothing, the deck reckons each piece given heard a latency later.
+#[test]
+fn told_nothing_the_latency_is_reckoned() {
+    let mut deck = Deck::default();
+    deck.set_output(48_000, 0.1);
+    deck.play(vec![clock_piece()], 0.0, 0.0, 10.0, None, 1.0 / 24.0, 1, 0.0);
+    // nothing given yet: the reckoning
+    let mut now = 0.0;
+    assert!(near(said(take(&mut deck, 480, &mut now)[0]), 0.1));
+    // given at 0, heard at 0.1: then 0.1 s of the play heard
+    assert!(near(deck.heard(0.1).unwrap().seconds, 0.1));
+    assert!(near(deck.heard(0.105).unwrap().seconds, 0.105));
+    assert_eq!(deck.latency(0.1).map(|l| l.told), Some(false));
 }
 
 #[test]
@@ -214,4 +285,23 @@ fn a_scene_playing_gathers_its_sound_once_not_on_every_frame() {
     // an edit while playing is heard at once
     s.with(|st| st.editor.changed());
     assert_eq!(s.with(|st| st.sound.gathered), 2);
+}
+
+/// The session's tick follows the deck: told by the output that 1.02 s of the play has been
+/// heard, the next display frame shows frame 25, however little time passed on the processor's
+/// clock (on its own clock it would still show frame 1).
+#[test]
+fn the_sessions_tick_shows_the_frame_heard() {
+    use tooncraft_engine::projfile::EditState;
+    let s = crate::Session::new();
+    s.with(|st| st.editor.open(song_scene(), &EditState::default()));
+    let out = s.sound_out();
+    out.set_output(48_000, 0.0);
+    s.play_pause();
+    assert!(s.is_playing());
+    out.render_f32(96_000);
+    let index = s.with(|st| st.sound.out.deck.lock().clock.map(|c| c.index)).unwrap();
+    out.presented(index + 48_960, 0.0);
+    s.tick();
+    assert_eq!(s.with(|st| st.editor.frame()), 25);
 }

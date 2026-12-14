@@ -26,6 +26,24 @@ pub(crate) struct Cue {
     /// The frames playback runs over (first and last).
     pub range: (u32, u32),
     pub looping: Option<LoopMode>,
+    /// Playback's run (a new one each start, and each move while playing).
+    pub run: u64,
+}
+
+/// What playback runs over: the scene, the clip open in it, the frames, the loop and the rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlayKey {
+    scene: usize,
+    open: Option<Id>,
+    range: (u32, u32),
+    looping: Option<LoopMode>,
+    rate: f64,
+}
+
+impl PlayKey {
+    fn of(cue: &Cue) -> PlayKey {
+        PlayKey { scene: cue.scene, open: cue.open, range: cue.range, looping: cue.looping, rate: cue.rate }
+    }
 }
 
 /// The longest a piece taken in runs, frames.
@@ -89,7 +107,41 @@ impl Editor {
             rate,
             range: self.looping.range(len),
             looping,
+            run: self.player.run(),
         }
+    }
+
+    /// What playback runs over now.
+    pub(crate) fn play_key_now(&self) -> PlayKey {
+        PlayKey::of(&self.sound_cue())
+    }
+
+    /// After a command, at time `now`: while playing, a frame moved by anything but playback (a
+    /// tap on the timeline, scrubbing) or a change to what playback runs over (the loop, the
+    /// clip's length or rate) starts a new run from the frame shown, for the sound to start again
+    /// there with it. What playback's sound follows then.
+    pub(crate) fn keep_playback_in_step(&mut self, now: f64) -> Cue {
+        let mut cue = self.sound_cue();
+        if !cue.playing {
+            self.play_key = None;
+            return cue;
+        }
+        let key = PlayKey::of(&cue);
+        let moved = self.frame != self.player.shown();
+        if self.play_key != Some(key) || moved {
+            if self.play_key.is_some() {
+                crate::applog::trail("playback", &format!("moved to frame {} while playing", self.frame));
+                self.player.moved(now, self.frame, cue.rate);
+                cue.run = self.player.run();
+            }
+            self.play_key = Some(key);
+        }
+        cue
+    }
+
+    /// Playback's run and the frames it has stepped in it.
+    pub(crate) fn playback_place(&self) -> (u64, u64) {
+        (self.player.run(), self.player.steps())
     }
 
     /// The open clip's pieces of sound, as playback hears them.

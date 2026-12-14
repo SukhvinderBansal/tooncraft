@@ -814,6 +814,8 @@ pub struct Editor {
     /// Counts the scenes opened from the scenes popover (see [`TimelineInfo::scene_openings`]).
     scene_openings: u64,
     player: Player,
+    /// What playback runs over while it plays (a change starts a new run where the frame is).
+    play_key: Option<sound::PlayKey>,
     view: View,
     viewport: Viewport,
     /// The screen's real pixels to the inch, once told (see [`Editor::touch_growth`]).
@@ -1229,6 +1231,7 @@ impl Editor {
             timeline_expanded: false,
             scene_openings: 0,
             player: Player::default(),
+            play_key: None,
             view: View::fit((1, 1), (1, 1)),
             viewport: Viewport::default(),
             screen_ppi: None,
@@ -5587,6 +5590,7 @@ impl Editor {
             self.play_from = self.frame;
             let (rate, len, lp) = (self.rate(), self.length(), self.looping);
             self.frame = self.player.play(now, self.frame, rate, len, &lp);
+            self.play_key = Some(self.play_key_now());
         }
         self.changed();
     }
@@ -5594,13 +5598,20 @@ impl Editor {
     /// Steps playback to time `now` (and a Liquify stroke under way, and the view's glide); true
     /// when the frame or the view changed.
     pub fn tick(&mut self, now: f64) -> bool {
+        self.tick_heard(now, None)
+    }
+
+    /// [`Editor::tick`], with how much of playback's sound has been heard (by the deck): while
+    /// sound plays, the frame shown is the one that sound belongs to.
+    pub(crate) fn tick_heard(&mut self, now: f64, heard: Option<crate::sound::Heard>) -> bool {
         let liquified = self.liquify_tick(now) | self.glide_tick(now);
         if !self.player.is_playing() {
             return liquified;
         }
         let (rate, len, lp) = (self.rate(), self.length(), self.looping);
         let was_playing = self.player.is_playing();
-        let f = self.player.tick(now, self.frame, rate, len, &lp);
+        let heard = heard.filter(|h| h.run == self.player.run()).map(|h| h.seconds);
+        let f = self.player.tick_heard(now, self.frame, rate, len, &lp, heard);
         let changed = f != self.frame || was_playing != self.player.is_playing();
         if !self.player.is_playing() {
             self.clear_secondary();

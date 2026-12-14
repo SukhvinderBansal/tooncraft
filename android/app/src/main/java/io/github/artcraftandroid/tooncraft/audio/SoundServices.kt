@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -120,11 +121,17 @@ object SoundServices {
         }
     }
 
-    /** The speaker, fed from [out] on a thread of its own while it runs (see [SpeakerFeed]). */
+    /**
+     * The speaker, fed from [out] on a thread of its own while it runs (see [SpeakerFeed]), telling
+     * the core when the device plays what it was given (its timestamps) as often as the core asks.
+     */
     class Output(private val out: SoundOut) {
         private val rate = 44_100
+        private val chunk = 512
         private val track: AudioTrack
         private val feed: SpeakerFeed
+        private val stamp = AudioTimestamp()
+        private var lastStamp = Long.MIN_VALUE
 
         init {
             val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
@@ -140,15 +147,27 @@ object SoundServices {
                 .setBufferSizeInBytes(min.coerceAtLeast(4096))
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
-            // what is written now is heard a buffer later
-            out.setOutput(rate.toUInt(), min / 4.0 / rate)
+            // what is written now is heard about a buffer (and the piece in hand) later, until the
+            // device's timestamps say
+            out.setOutput(rate.toUInt(), (track.bufferSizeInFrames + chunk) / rate.toDouble())
             track.play()
             feed = SpeakerFeed(
-                render = { out.render(512u) },
-                write = { bytes -> track.write(bytes, 0, bytes.size) },
+                render = { out.render(chunk.toUInt()) },
+                write = { bytes ->
+                    track.write(bytes, 0, bytes.size)
+                    tellWhenHeard()
+                },
                 pause = { track.pause() },
                 play = { track.play() },
             )
+        }
+
+        /** The device's latest timestamp (a frame and when it was heard), when the core wants one. */
+        private fun tellWhenHeard() {
+            if (!out.wantsTimestamp() || !track.getTimestamp(stamp)) return
+            if (stamp.nanoTime == lastStamp || stamp.framePosition < 0) return
+            lastStamp = stamp.nanoTime
+            out.presented(stamp.framePosition.toULong(), (System.nanoTime() - stamp.nanoTime) / 1e9)
         }
 
         /** The app out of sight ([on]): the speaker paused and nothing made for it; or back in front. */

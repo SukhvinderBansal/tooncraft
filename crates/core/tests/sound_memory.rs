@@ -138,14 +138,14 @@ fn held_apart(pieces: &[Piece]) -> Vec<Piece> {
 fn played(pieces: Vec<Piece>, seconds: f64, buffer: usize) -> (Vec<f32>, (Duration, usize, usize)) {
     let mut deck = Deck::default();
     deck.set_output(RATE, 0.0);
-    deck.play(pieces, 0.0, 0.0, seconds, None, 1.0 / 24.0);
+    deck.play(pieces, 0.0, 0.0, seconds, None, 1.0 / 24.0, 1, 0.0);
     let frames = (seconds * f64::from(RATE)) as usize;
     // (room for the last buffer whole: grown there, all of it would be copied in that buffer's time)
     let mut out = Vec::with_capacity((frames + buffer) * 2);
     let (mut slowest, mut which, mut n) = (Duration::ZERO, 0, 0);
     while out.len() < frames * 2 {
         let t = Instant::now();
-        out.extend(deck.render(buffer));
+        out.extend(deck.render(buffer, 0.0));
         let took = t.elapsed();
         if took > slowest {
             (slowest, which) = (took, n);
@@ -225,7 +225,7 @@ fn a_long_sound_takes_its_files_memory_once_and_sounds_the_same() {
             let mut deck = Deck::default();
             deck.set_output(RATE, 0.0);
             deck.snippet(pieces, at, 1.0 / 24.0);
-            deck.render(2048)
+            deck.render(2048, 0.0)
         };
         assert!(snippet(heard.clone()) == snippet(apart.clone()), "scrubbed at frame {frame}");
     }

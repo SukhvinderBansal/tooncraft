@@ -4,11 +4,17 @@
 //! The interface's sound output pulls samples from a [`SoundOut`] on its own thread; the deck it
 //! reads is set by the editor as playback starts, loops, stops and as the frame is moved by hand.
 //! Its clock is the scene's time in seconds: playback from frame `f` at the clip's rate (whole or
-//! not) starts at `(f − 1) / rate`, as the picture does, ahead by the output's latency (what is played now is heard
-//! that much later), and wraps where the picture wraps.
+//! not) starts at `(f − 1) / rate`, as the picture does, ahead by the output's latency (what is
+//! played now is heard that much later), and wraps where the picture wraps.
+//!
+//! The output tells when its samples are heard (a device's timestamp: frame `n` heard at time `t`;
+//! or, telling nothing, a latency reckoned from its buffer), so the deck knows how much of a
+//! play's sound has been heard at any moment: the latency it starts ahead by is measured from
+//! that, and playback's picture follows it while sound plays ([`Deck::heard`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use tooncraft_engine::audio::mix::{Piece, Volume, mix};
@@ -300,6 +306,48 @@ enum Run {
     Snippet { at: f64, end: f64 },
 }
 
+/// When the output hears a sample: its frame `index` (counted from the first the deck gave it)
+/// is heard at time `at` (the deck's clock, seconds), as the device `told` at `given`, or as
+/// reckoned from the latency when it tells nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Anchor {
+    index: f64,
+    at: f64,
+    told: bool,
+    given: f64,
+}
+
+/// A play's place on the output: playback's run it goes with, the output frame its first sample
+/// went out as, and how far ahead of the picture's start it began (seconds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlayClock {
+    run: u64,
+    index: u64,
+    lead: f64,
+}
+
+/// How much of a play's sound has been heard: playback's run it goes with, and the seconds heard,
+/// counted from the run's first frame as the picture counts them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Heard {
+    pub run: u64,
+    pub seconds: f64,
+}
+
+/// What the output last said of when it is heard, for the log: the latency (seconds from a sample
+/// being given to it being heard) and whether the device told it (else it was reckoned).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Latency {
+    pub seconds: f64,
+    pub told: bool,
+}
+
+/// How long a device's word on when it is heard is taken (seconds); after that the latency is
+/// reckoned again.
+const TOLD_FRESH: f64 = 2.0;
+/// How often the device is asked when it is heard (seconds).
+const ASK_EVERY: f64 = 0.5;
+
 /// The mixer the output reads.
 #[derive(Debug)]
 pub struct Deck {
@@ -307,21 +355,48 @@ pub struct Deck {
     latency: f64,
     pieces: Vec<Piece>,
     run: Run,
+    /// Output frames given out since the output was set.
+    given: u64,
+    /// When the output hears what it is given.
+    anchor: Option<Anchor>,
+    /// The play under way (or played out) and where it began on the output.
+    clock: Option<PlayClock>,
 }
 
 impl Default for Deck {
     fn default() -> Deck {
-        Deck { rate: DEFAULT_RATE, latency: 0.0, pieces: Vec::new(), run: Run::Still }
+        Deck {
+            rate: DEFAULT_RATE,
+            latency: 0.0,
+            pieces: Vec::new(),
+            run: Run::Still,
+            given: 0,
+            anchor: None,
+            clock: None,
+        }
     }
 }
 
 impl Deck {
     /// Plays `pieces` from scene time `at` (seconds), within `lo..hi`, looping as `looping` says,
-    /// the frames `frame` seconds long.
-    pub fn play(&mut self, pieces: Vec<Piece>, at: f64, lo: f64, hi: f64, looping: Option<LoopMode>, frame: f64) {
+    /// the frames `frame` seconds long, with playback's run `run`, at time `now` (the deck's
+    /// clock): ahead by the latency the output shows then (else as it was set).
+    pub fn play(
+        &mut self,
+        pieces: Vec<Piece>,
+        at: f64,
+        lo: f64,
+        hi: f64,
+        looping: Option<LoopMode>,
+        frame: f64,
+        run: u64,
+        now: f64,
+    ) {
         self.pieces = pieces;
-        let at = (at + self.latency).max(0.0);
+        let lead = self.queued(now).unwrap_or(self.latency);
+        let at = (at + lead).max(0.0);
         self.run = Run::Playing { at, lo, hi: hi.max(lo), looping, back: 0.0, frame: frame.max(0.0) };
+        self.clock = Some(PlayClock { run, index: self.given, lead });
         // ahead of the end by the latency: wrapped as the picture will be
         self.settle();
     }
@@ -330,11 +405,60 @@ impl Deck {
     pub fn snippet(&mut self, pieces: Vec<Piece>, at: f64, seconds: f64) {
         self.pieces = pieces;
         self.run = Run::Snippet { at, end: at + seconds.max(0.0) };
+        self.clock = None;
     }
 
     /// Plays nothing.
     pub fn stop(&mut self) {
         self.run = Run::Still;
+        self.clock = None;
+    }
+
+    /// The device's word: output frame `index` (counted from the first it was given) is heard at
+    /// time `at` (the deck's clock; past or to come), said at time `now`. Frames not given yet
+    /// can't have been heard: such a word is left.
+    pub fn presented(&mut self, index: f64, at: f64, now: f64) {
+        if index.is_finite() && at.is_finite() && now.is_finite() && index >= 0.0 && index <= self.given as f64 {
+            self.anchor = Some(Anchor { index, at, told: true, given: now });
+        }
+    }
+
+    /// Whether the device should be asked when it is heard (at time `now`): never told, or not
+    /// for a while.
+    pub fn wants_told(&self, now: f64) -> bool {
+        !self.anchor.is_some_and(|a| a.told && now - a.given < ASK_EVERY)
+    }
+
+    /// The output frame heard at time `now` (not whole), none when it isn't known, or the output
+    /// has heard everything it was given (no longer fed, or its word is old).
+    fn heard_index(&self, now: f64) -> Option<f64> {
+        let a = self.anchor?;
+        let i = a.index + (now - a.at) * f64::from(self.rate.max(1));
+        (i.is_finite() && i <= self.given as f64).then_some(i)
+    }
+
+    /// How long what is given now takes to be heard, at time `now` (none when not known).
+    pub fn queued(&self, now: f64) -> Option<f64> {
+        let i = self.heard_index(now)?;
+        Some(((self.given as f64 - i) / f64::from(self.rate.max(1))).max(0.0))
+    }
+
+    /// The latency at time `now`, and whether the device told it.
+    pub fn latency(&self, now: f64) -> Option<Latency> {
+        let told = self.anchor.is_some_and(|a| a.told);
+        self.queued(now).map(|seconds| Latency { seconds, told })
+    }
+
+    /// How much of the play under way has been heard at time `now`: none before its first sample
+    /// is, when nothing is known of when the output hears, while still, or with nothing to hear
+    /// (the picture keeps its own time then).
+    pub fn heard(&self, now: f64) -> Option<Heard> {
+        let c = self.clock?;
+        if self.pieces.is_empty() {
+            return None;
+        }
+        let into = self.heard_index(now)? - c.index as f64;
+        (into >= 0.0).then(|| Heard { run: c.run, seconds: c.lead + into / f64::from(self.rate.max(1)) })
     }
 
     /// The pieces while playing goes on (after an edit).
@@ -358,10 +482,14 @@ impl Deck {
         self.rate
     }
 
-    /// The output's rate (frames a second) and how long what it is given takes to be heard.
+    /// The output's rate (frames a second) and how long what it is given takes to be heard (a
+    /// reckoning, until the device tells): a new output, counted from its first frame.
     pub fn set_output(&mut self, rate: u32, latency: f64) {
         self.rate = rate.clamp(8_000, 192_000);
         self.latency = if latency.is_finite() { latency.clamp(0.0, 1.0) } else { 0.0 };
+        self.given = 0;
+        self.anchor = None;
+        self.clock = None;
     }
 
     /// A start past the end wraps (or stops) as the picture would.
@@ -376,8 +504,13 @@ impl Deck {
         }
     }
 
-    /// The next `frames` frames, two channels interleaved.
-    pub fn render(&mut self, frames: usize) -> Vec<f32> {
+    /// The next `frames` frames, two channels interleaved, given at time `now` (the deck's clock):
+    /// heard a latency from now unless the device has told otherwise lately.
+    pub fn render(&mut self, frames: usize, now: f64) -> Vec<f32> {
+        if now.is_finite() && !self.anchor.is_some_and(|a| a.told && now - a.given < TOLD_FRESH) {
+            self.anchor = Some(Anchor { index: self.given as f64, at: now + self.latency, told: false, given: now });
+        }
+        self.given = self.given.saturating_add(frames as u64);
         let rate = f64::from(self.rate.max(1));
         let mut out = Vec::with_capacity(frames * usize::from(CHANNELS));
         let mut left = frames;
@@ -443,24 +576,46 @@ pub(crate) struct SoundSync {
     pub(crate) gathered: u64,
     /// The Audio Recording sheet, while it is open.
     pub(crate) recorder: Option<Recorder>,
+    /// How the play under way keeps to its sound (told in the log as it ends).
+    pub(crate) watch: PlayWatch,
 }
 
 impl SoundSync {
+    /// The deck on the clock started at `started` (the session's).
+    pub(crate) fn on_clock(started: Instant) -> SoundSync {
+        SoundSync { out: Arc::new(SoundOut::on_clock(started)), ..SoundSync::default() }
+    }
+
     /// Starts, stops or scrubs the deck as the editor has moved since last time (`scrub`: Settings'
-    /// Play Audio While Scrubbing).
-    pub(crate) fn sync(&mut self, editor: &crate::editor::Editor, scrub: bool) {
-        let cue = editor.sound_cue();
+    /// Play Audio While Scrubbing), at time `now` (the editor's clock). A frame moved while playing
+    /// (or the frames playback runs over changed) starts a new run of playback there, and the
+    /// sound again with it.
+    pub(crate) fn sync(&mut self, editor: &mut crate::editor::Editor, scrub: bool, now: f64) {
+        let cue = editor.keep_playback_in_step(now);
         let Some(last) = self.last.replace(cue) else { return };
         let frame_seconds = tooncraft_engine::playback::frame_time(cue.rate);
         let at = f64::from(cue.frame.max(1) - 1) * frame_seconds;
         let same_place = (cue.scene, cue.open) == (last.scene, last.open);
-        if cue.playing && (!last.playing || !same_place) {
-            let (lo, hi) = cue.range;
-            let (lo, hi) = (f64::from(lo.max(1) - 1) * frame_seconds, f64::from(hi.max(1)) * frame_seconds);
+        if cue.playing && (!last.playing || !same_place || cue.run != last.run) {
+            let (first, last_frame) = cue.range;
+            // from where the picture goes on: within the frames it runs over
+            let from = cue.frame.clamp(first.max(1), last_frame.max(first).max(1));
+            let at = f64::from(from - 1) * frame_seconds;
+            let (lo, hi) = (f64::from(first.max(1) - 1) * frame_seconds, f64::from(last_frame.max(1)) * frame_seconds);
             // (gathered before the deck is held: the output waits for nothing but the swap)
             let pieces = editor.sound_pieces();
             self.gathered += 1;
-            self.out.deck.lock().play(pieces, at, lo, hi, cue.looping, frame_seconds);
+            let latency = {
+                let mut deck = self.out.deck.lock();
+                deck.play(pieces, at, lo, hi, cue.looping, frame_seconds, cue.run, now);
+                deck.latency(now)
+            };
+            if last.playing && same_place {
+                self.watch.moved();
+            } else {
+                self.watch.end(now);
+                self.watch.begin(from, cue.rate, now, latency, self.out.deck.lock().rate());
+            }
             self.revision = editor.heard_revision();
         } else if cue.playing {
             // edits while playing are heard at once
@@ -476,10 +631,130 @@ impl SoundSync {
             if !ended {
                 self.out.deck.lock().stop();
             }
+            self.watch.end(now);
         } else if scrub && same_place && cue.frame != last.frame {
             let pieces = editor.sound_pieces_at(cue.frame);
             self.out.deck.lock().snippet(pieces, at, frame_seconds);
         }
+    }
+}
+
+/// How a play kept to its sound, for the log: one line a play, as it ends, so a log shared after
+/// playing tells whether the picture and the sound were together and what the output said.
+#[derive(Debug, Default)]
+pub(crate) struct PlayWatch {
+    on: Option<Watched>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Watched {
+    from: u32,
+    rate: f64,
+    began: f64,
+    latency: Option<Latency>,
+    output_rate: u32,
+    moves: u32,
+    /// Steps of playback, those on the sound's clock, frames left out and steps held.
+    ticks: u64,
+    by_sound: u64,
+    left_out: u64,
+    held: u64,
+    /// After each step on the sound's clock: how far the sound heard was past the start of the
+    /// frame shown (seconds; below 0 the picture was ahead), least and most.
+    least: f64,
+    most: f64,
+}
+
+impl PlayWatch {
+    pub(crate) fn begin(&mut self, from: u32, rate: f64, now: f64, latency: Option<Latency>, output_rate: u32) {
+        self.on = Some(Watched {
+            from,
+            rate,
+            began: now,
+            latency,
+            output_rate,
+            moves: 0,
+            ticks: 0,
+            by_sound: 0,
+            left_out: 0,
+            held: 0,
+            least: f64::INFINITY,
+            most: f64::NEG_INFINITY,
+        });
+    }
+
+    pub(crate) fn moved(&mut self) {
+        if let Some(w) = &mut self.on {
+            w.moves += 1;
+        }
+    }
+
+    /// A step of playback: its run and steps before and after, and the sound heard then.
+    pub(crate) fn tick(&mut self, before: (u64, u64), after: (u64, u64), heard: Option<Heard>) {
+        let Some(w) = &mut self.on else { return };
+        w.ticks += 1;
+        let Some(h) = heard.filter(|h| h.run == after.0) else { return };
+        w.by_sound += 1;
+        if before.0 == after.0 {
+            w.left_out += after.1.saturating_sub(before.1).saturating_sub(1);
+        }
+        let past = h.seconds - after.1 as f64 * tooncraft_engine::playback::frame_time(w.rate);
+        if past < 0.0 {
+            w.held += 1;
+        }
+        w.least = w.least.min(past);
+        w.most = w.most.max(past);
+    }
+
+    /// The play ends at time `now`: its line told.
+    pub(crate) fn end(&mut self, now: f64) {
+        if let Some(w) = self.on.take() {
+            crate::applog::note("playback sound", w.line(now));
+        }
+    }
+}
+
+impl Watched {
+    fn line(&self, now: f64) -> String {
+        let ms = |s: f64| (s * 1000.0).round() as i64;
+        let fps = if (self.rate - self.rate.round()).abs() < 1e-9 {
+            format!("{}", self.rate.round() as i64)
+        } else {
+            format!("{:.3}", self.rate)
+        };
+        let output = match self.latency {
+            Some(l) => format!(
+                "output {} Hz, latency {} ms ({})",
+                self.output_rate,
+                ms(l.seconds),
+                if l.told { "told by the device" } else { "reckoned from its buffer" }
+            ),
+            None => "no sound output running".to_owned(),
+        };
+        let moves = if self.moves > 0 { format!(", moved {} times while playing", self.moves) } else { String::new() };
+        let kept = if self.by_sound == 0 {
+            format!(
+                "the picture on its own clock for all {} steps (the output told nothing of when it is heard)",
+                self.ticks
+            )
+        } else {
+            format!(
+                "the picture on the sound's clock for {} of {} steps, {} frames left out to keep up, {} steps held \
+                 for the sound; the sound heard {} to {} ms past the start of the frame shown (a frame lasts {} ms)",
+                self.by_sound,
+                self.ticks,
+                self.left_out,
+                self.held,
+                ms(self.least),
+                ms(self.most),
+                ms(tooncraft_engine::playback::frame_time(self.rate)),
+            )
+        };
+        format!(
+            "played {:.1} s from frame {} at {fps} fps{moves}; {output}; {kept}",
+            (now - self.began).max(0.0),
+            self.from
+        )
     }
 }
 
@@ -629,15 +904,31 @@ impl Recorder {
 
 /// The sound output's side of the deck: the interface's audio thread pulls samples from it,
 /// without waiting on the editor.
-#[derive(Debug, Default, uniffi::Object)]
+#[derive(Debug, uniffi::Object)]
 pub struct SoundOut {
     pub(crate) deck: Arc<Mutex<Deck>>,
+    /// The deck's clock: the session's.
+    started: Instant,
+}
+
+impl Default for SoundOut {
+    fn default() -> SoundOut {
+        SoundOut::on_clock(Instant::now())
+    }
+}
+
+impl SoundOut {
+    /// A deck on the clock started at `started`.
+    pub(crate) fn on_clock(started: Instant) -> SoundOut {
+        SoundOut { deck: Arc::default(), started }
+    }
 }
 
 #[uniffi::export]
 impl SoundOut {
     /// The output's rate (frames a second) and its latency (seconds from being given a sample to
-    /// it being heard).
+    /// it being heard, as reckoned from its buffer; the device's timestamps, told through
+    /// [`SoundOut::presented`], measure it): a new output, its frames counted from here.
     pub fn set_output(&self, rate: u32, latency: f64) {
         self.deck.lock().set_output(rate, latency);
     }
@@ -647,6 +938,20 @@ impl SoundOut {
     pub fn render(&self, frames: u32) -> Vec<u8> {
         let out = self.render_f32(frames);
         out.iter().flat_map(|v| audio::to_i16(*v).to_le_bytes()).collect()
+    }
+
+    /// The device's timestamp: its frame `position` (counted from the first given since
+    /// [`SoundOut::set_output`]) was heard `age` seconds ago.
+    pub fn presented(&self, position: u64, age: f64) {
+        let now = self.now();
+        self.deck.lock().presented(position as f64, now - age, now);
+    }
+
+    /// Whether the output should ask the device for a timestamp now (and tell it through
+    /// [`SoundOut::presented`]).
+    pub fn wants_timestamp(&self) -> bool {
+        let now = self.now();
+        self.deck.lock().wants_told(now)
     }
 
     /// Whether anything is playing (the output may rest while nothing is).
@@ -662,9 +967,33 @@ impl SoundOut {
 impl SoundOut {
     /// The next `frames` frames to play, two channels interleaved, −1..1.
     pub fn render_f32(&self, frames: u32) -> Vec<f32> {
-        self.deck.lock().render(frames.min(1 << 16) as usize)
+        self.render_f32_heard_in(frames, None)
+    }
+
+    /// [`SoundOut::render_f32`], the first of them heard `delay` seconds from now as the device
+    /// says (none when it says nothing).
+    pub fn render_f32_heard_in(&self, frames: u32, delay: Option<f64>) -> Vec<f32> {
+        let now = self.now();
+        let mut deck = self.deck.lock();
+        if let Some(d) = delay.filter(|d| d.is_finite() && *d >= 0.0) {
+            let at = deck.given as f64;
+            deck.presented(at, now + d, now);
+        }
+        deck.render(frames.min(1 << 16) as usize, now)
+    }
+
+    /// The deck's clock, seconds.
+    pub(crate) fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// How much of the play under way has been heard at time `now` (see [`Deck::heard`]).
+    pub(crate) fn heard(&self, now: f64) -> Option<Heard> {
+        self.deck.lock().heard(now)
     }
 }
 
+#[cfg(test)]
+mod clock_tests;
 #[cfg(test)]
 mod tests;

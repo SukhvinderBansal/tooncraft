@@ -1552,7 +1552,7 @@ impl Session {
         }
         let scrub = st.prefs.on(settings::Pref::ScrubbingAudio);
         let State { sound, editor, .. } = &mut *st;
-        sound.sync(editor, scrub);
+        sound.sync(editor, scrub, self.shared.now());
         video_api::Media::keep(st, &Arc::downgrade(&self.shared));
         self.shared.wake.notify_all();
         out
@@ -2369,6 +2369,8 @@ impl Session {
         let stroke_lag = Arc::new(Mutex::new(applog::stroke_lag::StrokeLag::default()));
         let mut touches = touch::Touches::default();
         touches.watch_lag(stroke_lag.clone());
+        // the session's clock, the sound deck's too
+        let started = Instant::now();
         let state = State {
             editor: editor_within(project, &memory),
             touches,
@@ -2400,7 +2402,7 @@ impl Session {
             copied_easing: None,
             export_prefs: export::ExportPrefs::default(),
             export: export_api::ExportState::default(),
-            sound: sound::SoundSync::default(),
+            sound: sound::SoundSync::on_clock(started),
             media: video_api::Media::default(),
             import: None,
             backup: backup::Reminder::default(),
@@ -2419,7 +2421,7 @@ impl Session {
             shared: Arc::new(Shared {
                 state: Mutex::new(state),
                 wake: Condvar::new(),
-                started: Instant::now(),
+                started,
                 saving: Mutex::new(None),
                 pictures: Mutex::new(pictures::Pictures::default()),
                 pictures_wake: Condvar::new(),
@@ -3600,11 +3602,18 @@ impl Session {
     }
 
     /// Steps playback to now; true when the frame changed. Called every display frame while
-    /// playing.
+    /// playing. While sound plays, the frame is the one the sound heard now belongs to.
     pub fn tick(&self) -> bool {
         let now = self.shared.now();
+        let stepped = self.with(|st| {
+            let heard = st.sound.out.heard(now);
+            let before = st.editor.playback_place();
+            let stepped = st.editor.tick_heard(now, heard);
+            st.sound.watch.tick(before, st.editor.playback_place(), heard);
+            stepped
+        });
         // (vector layers' sharp pictures being drawn or sent)
-        self.edit(|e| e.tick(now)) | self.with(|st| st.sharp.busy())
+        stepped | self.with(|st| st.sharp.busy())
     }
 
     pub fn is_playing(&self) -> bool {

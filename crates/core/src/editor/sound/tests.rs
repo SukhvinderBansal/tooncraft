@@ -241,7 +241,7 @@ fn playing_setup() -> (Editor, SoundSync) {
     assert!(e.import_sound("Clock", &clock(), false));
     let mut sync = SoundSync::default();
     sync.out.set_output(44_100, 0.0);
-    sync.sync(&e, true);
+    sync.sync(&mut e, true, 0.0);
     (e, sync)
 }
 
@@ -253,9 +253,9 @@ fn said(v: f32) -> f64 {
 fn playback_sound_keeps_to_the_frames() {
     let (mut e, mut sync) = playing_setup();
     e.go_to_frame(13);
-    sync.sync(&e, false);
+    sync.sync(&mut e, false, 0.0);
     e.play_pause(0.0);
-    sync.sync(&e, false);
+    sync.sync(&mut e, false, 0.0);
     // frame 13 at 24 a second: half a second in
     let out = sync.out.render(44_100);
     let first = from_i16(i16::from_le_bytes([out[0], out[1]]));
@@ -263,7 +263,7 @@ fn playback_sound_keeps_to_the_frames() {
     // a second later (ticked as a display does) the picture is on frame 37 and the sound at its start
     for k in 1..=60 {
         e.tick(f64::from(k) / 60.0 + 1e-6);
-        sync.sync(&e, false);
+        sync.sync(&mut e, false, 0.0);
     }
     assert_eq!(e.frame(), 37);
     let next = sync.out.render(1);
@@ -271,7 +271,7 @@ fn playback_sound_keeps_to_the_frames() {
     assert!((said(next) - 36.0 / 24.0).abs() < 0.001, "{}", said(next));
     // paused: nothing more
     e.play_pause(1.0);
-    sync.sync(&e, false);
+    sync.sync(&mut e, false, 0.0);
     assert!(sync.out.render(8).iter().all(|b| *b == 0));
 }
 
@@ -280,9 +280,9 @@ fn a_looped_scene_wraps_its_sound_with_the_picture() {
     let (mut e, mut sync) = playing_setup();
     e.looping = Loop { enabled: true, start: Some(1), end: Some(24), ..Loop::default() };
     e.go_to_frame(1);
-    sync.sync(&e, false);
+    sync.sync(&mut e, false, 0.0);
     e.play_pause(0.0);
-    sync.sync(&e, false);
+    sync.sync(&mut e, false, 0.0);
     // a second and a quarter: the loop's first quarter second again
     let out = sync.out.render(55_125);
     let at = 2 * 2 * 55_124;
@@ -290,11 +290,41 @@ fn a_looped_scene_wraps_its_sound_with_the_picture() {
     assert!((said(last) - 0.25).abs() < 0.001, "{}", said(last));
 }
 
+/// The frame moved while playing (a tap on the timeline): the sound starts again there with it,
+/// rather than playing on from where it was; so does turning the loop on while playing.
+#[test]
+fn a_frame_moved_while_playing_moves_the_sound_with_it() {
+    let (mut e, mut sync) = playing_setup();
+    e.play_pause(0.0);
+    sync.sync(&mut e, false, 0.0);
+    let run = e.sound_cue().run;
+    for k in 1..=30 {
+        let now = f64::from(k) / 60.0 + 1e-6;
+        e.tick(now);
+        sync.sync(&mut e, false, now);
+    }
+    assert_eq!((e.frame(), e.sound_cue().run), (13, run));
+    e.go_to_frame(100);
+    sync.sync(&mut e, false, 0.6);
+    assert_eq!(e.sound_cue().run, run + 1);
+    let out = sync.out.render(1);
+    let first = from_i16(i16::from_le_bytes([out[0], out[1]]));
+    assert!((said(first) - 99.0 / 24.0).abs() < 0.001, "{}", said(first));
+    // the picture goes on from there
+    e.tick(0.6 + 1.0 / 24.0 + 1e-6);
+    sync.sync(&mut e, false, 0.6 + 1.0 / 24.0 + 1e-6);
+    assert_eq!((e.frame(), e.sound_cue().run), (101, run + 1));
+    // the loop turned on while playing: again from the frame shown
+    e.looping = Loop { enabled: true, start: Some(90), end: Some(120), ..Loop::default() };
+    sync.sync(&mut e, false, 0.7);
+    assert_eq!(e.sound_cue().run, run + 2);
+}
+
 #[test]
 fn scrubbing_plays_one_frame_when_the_setting_is_on() {
     let (mut e, mut sync) = playing_setup();
     e.go_to_frame(49);
-    sync.sync(&e, true);
+    sync.sync(&mut e, true, 0.0);
     // two seconds in, one frame's worth (1837.5 samples) then nothing
     let out = sync.out.render(3000);
     let first = from_i16(i16::from_le_bytes([out[0], out[1]]));
@@ -302,7 +332,7 @@ fn scrubbing_plays_one_frame_when_the_setting_is_on() {
     assert!(out[4 * 1838..].iter().all(|b| *b == 0));
     // off: nothing
     e.go_to_frame(50);
-    sync.sync(&e, false);
+    sync.sync(&mut e, false, 0.0);
     assert!(sync.out.render(100).iter().all(|b| *b == 0));
 }
 

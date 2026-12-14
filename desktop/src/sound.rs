@@ -115,11 +115,12 @@ impl Output {
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let channels = usize::from(config.channels.max(1));
+        // (a reckoning until the system says when each callback's frames are heard)
         out.set_output(config.sample_rate.0, 0.05);
         let err = |e: cpal::StreamError| log::warn!("sound output: {e}");
         // the deck's two channels on the first two; one channel hears both
-        let fill = move |frames: usize| -> Vec<f32> {
-            let stereo = out.render_f32(u32::try_from(frames).unwrap_or(u32::MAX));
+        let fill = move |frames: usize, delay: Option<f64>| -> Vec<f32> {
+            let stereo = out.render_f32_heard_in(u32::try_from(frames).unwrap_or(u32::MAX), delay);
             let mut v = vec![0f32; frames * channels];
             for (f, &[l, r]) in stereo.as_chunks::<2>().0.iter().enumerate() {
                 if channels == 1 {
@@ -135,8 +136,8 @@ impl Output {
         let stream = match format {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 &config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let v = fill(data.len() / channels);
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    let v = fill(data.len() / channels, delay_of(info));
                     for (o, s) in data.iter_mut().zip(v) {
                         *o = s;
                     }
@@ -146,8 +147,8 @@ impl Output {
             ),
             cpal::SampleFormat::I16 => device.build_output_stream(
                 &config,
-                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    let v = fill(data.len() / channels);
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    let v = fill(data.len() / channels, delay_of(info));
                     for (o, s) in data.iter_mut().zip(v) {
                         *o = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
                     }
@@ -161,6 +162,12 @@ impl Output {
         stream.play().map_err(|e| e.to_string())?;
         Ok(Output { _stream: stream })
     }
+}
+
+/// How long from the callback until the first frame it fills is heard, as the system says.
+fn delay_of(info: &cpal::OutputCallbackInfo) -> Option<f64> {
+    let t = info.timestamp();
+    t.playback.duration_since(&t.callback).map(|d| d.as_secs_f64())
 }
 
 /// The microphone, its samples (16-bit little-endian, with their rate and channels) sent to the
