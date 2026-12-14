@@ -222,7 +222,7 @@ pub use sound_api::{
 pub use text_api::{TextLooks, text_looks, text_menu_icon, text_menu_label};
 pub use tool_api::{FillBlendMode, FillControl, FillOptions};
 pub use tooncraft_gpu as gpu;
-pub use touch::{GestureSettings, Phase, PointerEvent, PointerKind, TouchOutcome};
+pub use touch::{GestureSettings, Phase, PointerAt, PointerEvent, PointerKind, TouchOutcome};
 pub use transform_api::{
     ResizeFilter, TransformLooks, TransformOptions, resize_filter_icon, resize_filter_label, resize_filters,
     scaling_mode_icon, scaling_mode_label, scaling_modes, transform_action_icon, transform_looks,
@@ -2633,16 +2633,21 @@ impl Session {
         self.pointer(PointerEvent { id, phase, kind, x, y, pressure, radius, tilt, orientation, time })
     }
 
-    /// A pointer is landing, and the system says pointers `ids` are down (every pointer of its
-    /// event, the new one among them): a finger still held here that isn't among them lost its
-    /// lift on the way and is called off before the new one comes (see
-    /// [`touch::Touches::keep_live`]). How many were called off.
-    pub fn pointers_down(&self, ids: Vec<u64>) -> u32 {
+    /// Pointer `landing` is landing, and the system says `pointers` are down (every pointer of its
+    /// event, the new one among them, each where it is): a finger still held here that isn't
+    /// among them lost its lift on the way and is called off before the new one comes (see
+    /// [`touch::Touches::keep_live`]); a finger among them the canvas never heard land (it landed
+    /// on a bar, or the system took its swipe in from an edge) counts as down as the new one
+    /// lands, so that the new one is a second finger, not a first one drawing alone (see
+    /// [`touch::Touches::expect_landing`]). How many were called off.
+    pub fn pointers_down(&self, landing: u64, pointers: Vec<PointerAt>) -> u32 {
         let now = self.shared.now();
+        let ids: Vec<u64> = pointers.iter().map(|p| p.id).collect();
         let lost = self.with(|st| {
             take_moves(&self.shared, st);
             let time = now + st.touches.time_offset;
             let lost = st.touches.keep_live(&mut st.editor, &ids, time);
+            st.touches.expect_landing(landing, pointers);
             if lost > 0 {
                 // (as a finger called off by the system leaves things)
                 settings_api::keep_settings(st);
@@ -2655,6 +2660,29 @@ impl Session {
             log::warn!("touch: {lost} finger(s) whose lift never came called off as another landed");
         }
         u32::try_from(lost).unwrap_or(u32::MAX)
+    }
+
+    /// The canvas hears no more of pointers `ids` though the system has them down still: they
+    /// landed beside it (on a bar) and the last pointer that landed on it lifted, so their lifts
+    /// never come here. Those it counts as fingers are called off (see
+    /// [`Session::pointers_down`]). How many.
+    pub fn pointers_left(&self, ids: Vec<u64>) -> u32 {
+        let now = self.shared.now();
+        let left = self.with(|st| {
+            take_moves(&self.shared, st);
+            let time = now + st.touches.time_offset;
+            let left = st.touches.left(&mut st.editor, &ids, time);
+            if left > 0 {
+                settings_api::keep_settings(st);
+                note_touch_due(&self.shared, st);
+                self.shared.painting.store(st.editor.painting(), std::sync::atomic::Ordering::Release);
+            }
+            left
+        });
+        if left > 0 {
+            log::info!("touch: {left} finger(s) beside the canvas let go of as the last on it lifted");
+        }
+        u32::try_from(left).unwrap_or(u32::MAX)
     }
 
     /// Where the system expects pointer `id` to be next (its motion prediction): the stroke it

@@ -9,7 +9,7 @@ use tooncraft_engine::projfile::EditState;
 
 use crate::editor::Tool;
 use crate::settings::Pref;
-use crate::touch::{Phase, PointerEvent, PointerKind, TouchOutcome};
+use crate::touch::{Phase, PointerAt, PointerEvent, PointerKind, TouchOutcome};
 use crate::{PointerSample, Session, SettingsControl};
 
 /// A session on a 400 × 300 canvas with a square painted at (150..250, 100..200), fitted to a
@@ -399,10 +399,11 @@ fn pointers_down_calls_off_a_finger_the_system_no_longer_has() {
     finger(1, Phase::Up, 300.0, 0.2);
     finger(2, Phase::Up, 400.0, 0.2);
     assert!(s.with(|st| st.touches.any_down()), "the third finger's lift never came");
-    assert_eq!(s.pointers_down(vec![4]), 1);
+    let at = |id, x| PointerAt { id, kind: PointerKind::Touch, x, y: 400.0 };
+    assert_eq!(s.pointers_down(4, vec![at(4, 600.0)]), 1);
     assert!(!s.with(|st| st.touches.any_down()));
     finger(4, Phase::Down, 600.0, 1.0);
-    assert_eq!(s.pointers_down(vec![4, 5]), 0);
+    assert_eq!(s.pointers_down(5, vec![at(4, 600.0), at(5, 700.0)]), 0);
 }
 
 /// A 400 × 300 picture as a project's file gives it, packed (unpacked when wanted), an opaque
@@ -474,6 +475,13 @@ fn finger(s: &Session, id: u64, phase: Phase, at: (f32, f32), ago: f32) {
     s.pointer_now(id, phase, PointerKind::Touch, x, y, 1.0, 0.0, 0.0, 0.0, ago);
 }
 
+/// Touch `id` at canvas point `at` on `s`, as the system tells it among the pointers down as one
+/// lands.
+fn touch_at(s: &Session, id: u64, at: (f32, f32)) -> PointerAt {
+    let (x, y) = on_screen(s, at);
+    PointerAt { id, kind: PointerKind::Touch, x, y }
+}
+
 /// Finger `id` on `s` to canvas point `at`, `ago` seconds before now.
 fn finger_to(s: &Session, id: u64, at: (f32, f32), ago: f32) {
     s.pointer_moves(id, PointerKind::Touch, vec![PointerSample { ago, ..sample(on_screen(s, at)) }]);
@@ -517,7 +525,7 @@ fn a_stroke_a_second_finger_calls_off_shows_in_no_frame_from_its_landing_on() {
         // the first finger lands left of the square and draws across it, 15 ms a move (taken in
         // by the frames)
         let t0 = 0.5f32;
-        assert_eq!(s.pointers_down(vec![1]), 0);
+        assert_eq!(s.pointers_down(1, vec![touch_at(&s, 1, (160.0, 150.0))]), 0);
         finger(&s, 1, Phase::Down, (160.0, 150.0), t0);
         for k in 1..=8 {
             finger_to(&s, 1, (160.0 + 10.0 * k as f32, 150.0), t0 - 0.015 * k as f32);
@@ -534,7 +542,7 @@ fn a_stroke_a_second_finger_calls_off_shows_in_no_frame_from_its_landing_on() {
         }
         // the second finger, 0.13 s after the first: the stroke is called off
         let tb = t0 - 0.13;
-        assert_eq!(s.pointers_down(vec![1, 2]), 0);
+        assert_eq!(s.pointers_down(2, vec![touch_at(&s, 1, (240.0, 150.0)), touch_at(&s, 2, (300.0, 150.0))]), 0);
         finger(&s, 2, Phase::Down, (300.0, 150.0), tb);
         assert!(!s.edit(|e| e.painting()), "warned {warned}: the stroke is called off as the second finger lands");
         let mut frames = Vec::new();
@@ -575,7 +583,7 @@ fn one_finger_alone_still_draws() {
     let before = s.edit(|e| e.current_drawing().map(|d| d.layers[0].pixels.clone())).unwrap();
     settled(&s);
     let t0 = 0.5f32;
-    assert_eq!(s.pointers_down(vec![1]), 0);
+    assert_eq!(s.pointers_down(1, vec![touch_at(&s, 1, (160.0, 150.0))]), 0);
     finger(&s, 1, Phase::Down, (160.0, 150.0), t0);
     let mut shown_red = Vec::new();
     for k in 1..=12 {
@@ -620,7 +628,7 @@ fn no_frame_drawn_after_a_second_finger_shows_the_stroke_it_called_off() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let t0 = 0.5f32;
-    assert_eq!(s.pointers_down(vec![1]), 0);
+    assert_eq!(s.pointers_down(1, vec![touch_at(&s, 1, (160.0, 150.0))]), 0);
     finger(&s, 1, Phase::Down, (160.0, 150.0), t0);
     for k in 1..=8 {
         finger_to(&s, 1, (160.0 + 10.0 * k as f32, 150.0), t0 - 0.015 * k as f32);
@@ -631,7 +639,7 @@ fn no_frame_drawn_after_a_second_finger_shows_the_stroke_it_called_off() {
     assert_eq!(shows(&mut r), (true, false), "the stroke under way shows over the square");
     let _ = s.trim_memory(15);
     let tb = t0 - 0.13;
-    assert_eq!(s.pointers_down(vec![1, 2]), 0);
+    assert_eq!(s.pointers_down(2, vec![touch_at(&s, 1, (240.0, 150.0)), touch_at(&s, 2, (300.0, 150.0))]), 0);
     finger(&s, 2, Phase::Down, (300.0, 150.0), tb);
     let mut drawn = vec![shows(&mut r)];
     let (a, b) = (on_screen(&s, (240.0, 150.0)), on_screen(&s, (300.0, 150.0)));
@@ -645,4 +653,134 @@ fn no_frame_drawn_after_a_second_finger_shows_the_stroke_it_called_off() {
     drawn.push(shows(&mut r));
     eprintln!("frames drawn from the second finger on (red, the square): {drawn:?}");
     assert!(drawn.iter().all(|&d| d == (false, true)), "{drawn:?}");
+}
+
+/// The layer's picture as the session holds it.
+fn layer_picture(s: &Session) -> tooncraft_engine::raster::Raster {
+    s.edit(|e| e.current_drawing().map(|d| d.layers[0].pixels.clone())).unwrap()
+}
+
+/// How the first finger of a touch reached the canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FirstFinger {
+    /// It landed on the canvas and drew, heard as ever.
+    Heard,
+    /// It landed at the screen's bottom edge and went up as the system's swipe in (its bars
+    /// shown): the canvas was told it was down, its landing and moves held back as a swipe's and
+    /// dropped; its moves and its lift reach the canvas from the second finger's landing on.
+    Swiped,
+    /// It landed on a bar beside the canvas: its events reach the canvas only from the second
+    /// finger's landing on, with the second's, and none once the second has lifted.
+    OnABar,
+}
+
+/// A tester's tablet drew a line under the second finger of a pinch (its log's "odd input"
+/// lines: a lift that never went down): the canvas never heard the first finger land, its swipe
+/// in from the screen's edge the system's (held back and dropped), or landed on a bar beside the
+/// canvas (whose events reach the canvas only with the next finger's landing on it). The second
+/// then landed as a first finger and drew. Each way, and with the first finger heard as ever:
+/// the second finger, 0.13 s after the first, pinches the canvas with it and nothing is drawn
+/// (the picture as it was, no undo step, no frame showing a stroke), and once both are up (or,
+/// for the one on a bar, heard of no more) no finger is held.
+#[test]
+fn a_second_finger_pinches_whatever_became_of_the_first_ones_landing() {
+    for first in [FirstFinger::Heard, FirstFinger::Swiped, FirstFinger::OnABar] {
+        let s = packed_session();
+        let before = layer_picture(&s);
+        settled(&s);
+        let view = s.view_map();
+        let (t0, tb) = (0.5f32, 0.37f32);
+        // where the first finger is as the second lands (screen units)
+        let a = match first {
+            FirstFinger::Heard => on_screen(&s, (240.0, 150.0)),
+            FirstFinger::Swiped => (500.0, 600.0),
+            FirstFinger::OnABar => (30.0, 400.0),
+        };
+        match first {
+            FirstFinger::Heard => {
+                assert_eq!(s.pointers_down(1, vec![touch_at(&s, 1, (160.0, 150.0))]), 0);
+                finger(&s, 1, Phase::Down, (160.0, 150.0), t0);
+                for k in 1..=8 {
+                    finger_to(&s, 1, (160.0 + 10.0 * k as f32, 150.0), t0 - 0.015 * k as f32);
+                }
+                assert!(s.edit(|e| e.painting()), "the first finger draws");
+            }
+            FirstFinger::Swiped => {
+                let at_edge = PointerAt { id: 1, kind: PointerKind::Touch, x: 500.0, y: 798.0 };
+                assert_eq!(s.pointers_down(1, vec![at_edge]), 0);
+            }
+            FirstFinger::OnABar => {}
+        }
+        let b = on_screen(&s, (300.0, 150.0));
+        let first_at = PointerAt { id: 1, kind: PointerKind::Touch, x: a.0, y: a.1 };
+        assert_eq!(s.pointers_down(2, vec![first_at, touch_at(&s, 2, (300.0, 150.0))]), 0);
+        finger(&s, 2, Phase::Down, (300.0, 150.0), tb);
+        let mut strokes = vec![s.edit(|e| e.painting())];
+        let (shown, _) = frame_picture(&s);
+        let mut inked = vec![red(shown.pixel_at(300, 150))];
+        for k in 1..=12 {
+            pinch_step(&s, a, b, tb, k);
+            if k % 3 == 0 {
+                let (shown, _) = frame_picture(&s);
+                strokes.push(s.edit(|e| e.painting()));
+                inked.push((0..12).any(|d| red(shown.pixel_at(300 + 3 * d, 150 - d))));
+            }
+        }
+        // the second lifts first
+        s.pointer_now(2, Phase::Up, PointerKind::Touch, b.0 + 36.0, b.1 - 18.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+        if first == FirstFinger::OnABar {
+            // (its lift never comes here: the canvas is told it hears no more of it)
+            assert_eq!(s.pointers_left(vec![1]), 1);
+        } else {
+            s.pointer_now(1, Phase::Up, PointerKind::Touch, a.0 - 36.0, a.1 + 18.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let _ = frame_picture(&s);
+        let after = layer_picture(&s);
+        let (moved, held) = (s.view_map() != view, s.with(|st| st.touches.any_down()));
+        let undo = s.edit(|e| e.can_undo());
+        eprintln!(
+            "{first:?}: stroke under way {strokes:?}, ink shown {inked:?}; the picture as before {}, an undo step {undo}, \
+             the canvas moved {moved}, a finger held after {held}",
+            after == before
+        );
+        assert!(strokes.iter().all(|s| !s) && inked.iter().all(|i| !i), "{first:?}: the second finger drew");
+        assert!(after == before && !undo, "{first:?}: the picture changed");
+        assert!(moved, "{first:?}: the two fingers moved nothing");
+        assert!(!held, "{first:?}: a finger is held with none down");
+    }
+}
+
+/// A finger landed on a bar beside the canvas and one on the canvas: the one on the bar lifting
+/// first (its lift reaching the canvas with the other's events) or not heard of after the other
+/// lifts, no finger is left held (it would keep saving waiting, as a finger down does), and the
+/// next finger alone draws as ever.
+#[test]
+fn a_finger_on_a_bar_is_held_no_longer_than_the_canvas_hears_of_it() {
+    for bar_lifts_first in [true, false] {
+        let s = packed_session();
+        settled(&s);
+        let bar = PointerAt { id: 1, kind: PointerKind::Touch, x: 30.0, y: 400.0 };
+        assert_eq!(s.pointers_down(2, vec![bar, touch_at(&s, 2, (300.0, 150.0))]), 0);
+        finger(&s, 2, Phase::Down, (300.0, 150.0), 0.3);
+        assert!(s.with(|st| st.touches.any_down()));
+        if bar_lifts_first {
+            s.pointer_now(1, Phase::Up, PointerKind::Touch, 30.0, 400.0, 1.0, 0.0, 0.0, 0.0, 0.2);
+            assert!(s.with(|st| st.touches.any_down()), "the finger on the canvas is still down");
+            finger(&s, 2, Phase::Up, (300.0, 150.0), 0.1);
+        } else {
+            finger(&s, 2, Phase::Up, (300.0, 150.0), 0.2);
+            assert!(s.with(|st| st.touches.any_down()), "the finger on the bar is down still, as far as is told");
+            assert_eq!(s.pointers_left(vec![1]), 1);
+        }
+        assert!(!s.with(|st| st.touches.any_down()), "bar lifts first {bar_lifts_first}: a finger is held");
+        // a finger alone draws
+        assert_eq!(s.pointers_down(3, vec![touch_at(&s, 3, (160.0, 150.0))]), 0);
+        finger(&s, 3, Phase::Down, (160.0, 150.0), 0.3);
+        finger_to(&s, 3, (200.0, 150.0), 0.2);
+        finger(&s, 3, Phase::Up, (240.0, 150.0), 0.1);
+        assert!(
+            red(layer_picture(&s).pixel_at(200, 150)),
+            "bar lifts first {bar_lifts_first}: the next finger drew nothing"
+        );
+    }
 }

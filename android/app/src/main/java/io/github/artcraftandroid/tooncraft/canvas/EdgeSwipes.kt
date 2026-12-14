@@ -27,9 +27,10 @@ internal data class SwipeEdges(
  * A lone finger landing at an edge where the system takes swipes in: with the canvas full screen its
  * bars hidden, the system shows them for a swipe and the canvas is never told, so its input ([T], in
  * the order it came) is held back until it is plainly no such swipe. Gone in far enough soon enough,
- * it was the system's and none of it is ever let go; held still past [EDGE_SWIPE_MS], lifted short
- * of a swipe (a tap) or joined by another pointer, all of it is let go as it came. The pen's input is
- * never held. One the system calls off is forgotten ([forget]).
+ * it was the system's and none of it is ever let go (unless another pointer joins it: see
+ * [anotherLands]); held still past [EDGE_SWIPE_MS], lifted short of a swipe (a tap) or joined by
+ * another pointer, all of it is let go as it came. The pen's input is never held. One the system
+ * calls off is forgotten ([forget]).
  */
 internal class EdgeSwipes<T> {
     private var held: MutableList<T>? = null
@@ -68,8 +69,19 @@ internal class EdgeSwipes<T> {
         return emptyList()
     }
 
-    /** Another pointer lands: what is held goes on first, as it came (one the system took stays its). */
-    fun anotherLands(): List<T> = letGo()
+    /**
+     * Another pointer lands: what is held goes on first, as it came. One the system took (its
+     * swipe dropped) is let go of with nothing sent: from here its moves and its lift go on to the
+     * canvas, which counts it a finger from where it is as the other lands, so that the other is a
+     * second finger (a pinch), not a first one drawing alone.
+     */
+    fun anotherLands(): List<T> {
+        if (swiped) {
+            forget()
+            return emptyList()
+        }
+        return letGo()
+    }
 
     /** Pointer [id] (one [takes] is true of) moves to ([x], [y]) at [time]: what goes on to the canvas now. */
     fun moved(id: Int, x: Float, y: Float, time: Long, input: T): List<T> {

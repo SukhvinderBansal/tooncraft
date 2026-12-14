@@ -2,8 +2,9 @@
 //! strokes on: each stroke's line as it ends (its pointer, its tool, its samples, its length on the
 //! canvas, the pressure the system gave, how it ended), a run of dots in a row as one line, a press
 //! no tool took, and input that is odd: a pointer going down again without lifting, a lift that
-//! never came, a lift that never went down, a mouse's events in a pen's stroke, a pointer whose
-//! kind changes while it is down, a place that isn't a number. Each is a note of its own kind (see
+//! never came, a lift that never went down, a pointer down whose landing never came, a mouse's
+//! events in a pen's stroke, a pointer whose kind changes while it is down, a place that isn't a
+//! number. Each is a note of its own kind (see
 //! [`super::notes`]), so that a run of one doesn't keep the others out. In a session, a stroke's
 //! line ends with what its frames made of it (see [`super::stroke_lag`]).
 
@@ -290,6 +291,17 @@ impl InputLog {
                 }
             }
         }
+    }
+
+    /// Finger `ev` (its landing as the canvas counts it) was down as pointer `landing` landed, the
+    /// canvas never having heard it land: told, and counted as down from here.
+    pub(crate) fn landed_unheard(&mut self, ev: &PointerEvent, landing: u64) {
+        odd(format!(
+            "pointer {} ({}) was down as pointer {landing} landed, its own landing never heard: a finger from there",
+            ev.id,
+            kind_name(ev.kind)
+        ));
+        self.event(ev);
     }
 
     /// The pointers down whose lift never came, seen as `ev` comes at `time` (`seen`, what it did):

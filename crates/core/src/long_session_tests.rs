@@ -11,7 +11,7 @@ use tooncraft_engine::projfile::EditState;
 use tooncraft_gpu::{Gpu, Renderer, wgpu};
 
 use crate::editor::Tool;
-use crate::touch::{Phase, PointerKind};
+use crate::touch::{Phase, PointerAt, PointerKind};
 use crate::{PointerSample, Session, gather_away, paint};
 
 const W: u32 = 1920;
@@ -165,7 +165,7 @@ fn round(s: &Session, d: &mut Drawer, first_stroke: usize, strokes: usize, warn_
         let len = 40.0 + (k * 53 % 360) as f32;
         let (x, y) = on_screen(s, (cx, cy));
         let t = Instant::now();
-        s.pointers_down(vec![1]);
+        s.pointers_down(1, vec![PointerAt { id: 1, kind: PointerKind::Pen, x, y }]);
         s.pointer_now(1, Phase::Down, PointerKind::Pen, x, y, 0.6, 0.0, 0.0, 0.0, 0.0);
         let mut took = t.elapsed();
         for m in 1..=MOVES {
@@ -198,9 +198,10 @@ fn round(s: &Session, d: &mut Drawer, first_stroke: usize, strokes: usize, warn_
     let before = s.view_map();
     let t = Instant::now();
     let (a, b) = ((800.0, 500.0), (1100.0, 600.0));
-    s.pointers_down(vec![2]);
+    let touch = |id, (x, y): (f32, f32)| PointerAt { id, kind: PointerKind::Touch, x, y };
+    s.pointers_down(2, vec![touch(2, a)]);
     s.pointer_now(2, Phase::Down, PointerKind::Touch, a.0, a.1, 1.0, 10.0, 0.0, 0.0, 0.0);
-    s.pointers_down(vec![2, 3]);
+    s.pointers_down(3, vec![touch(2, a), touch(3, b)]);
     s.pointer_now(3, Phase::Down, PointerKind::Touch, b.0, b.1, 1.0, 10.0, 0.0, 0.0, 0.0);
     for step in 1..=6 {
         let dx = 10.0 * step as f32;

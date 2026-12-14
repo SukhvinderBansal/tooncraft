@@ -130,11 +130,33 @@ class EdgeSwipesTest {
         assertEquals(false, edges.takes(1))
     }
 
+    /**
+     * A tester's tablet drew under the second finger of a pinch begun with a swipe up from the
+     * bottom edge: the first finger stayed the system's, so the canvas never heard of it and the
+     * second landed as a first finger. What it gave before is dropped still, but from the second's
+     * landing on its moves and its lift go on (the canvas counts it a finger from where it is).
+     */
     @Test
-    fun theSystemsSwipeStaysItsWhenAnotherLands() {
+    fun theSystemsSwipeJoinedByAnotherFingerGoesOnFromThere() {
         down(800f, 2550f, 0)
         move(800f, 2400f, 30)
+        assertEquals(emptyList<String>(), canvas)
         canvas += edges.anotherLands()
+        assertEquals(emptyList<String>(), canvas)
+        assertEquals(false, edges.takes(1))
+        assertNull(edges.due)
+        move(800f, 2000f, 60)
+        up(800f, 1900f, 90)
+        assertEquals(listOf("move 800.0,2000.0", "up 800.0,1900.0"), canvas)
+        // the next touch is the canvas's as ever
+        down(800f, 1000f, 500)
+        assertEquals("down 800.0,1000.0", canvas.last())
+    }
+
+    @Test
+    fun aSwipeTheSystemTookStaysItsWhileNoOtherLands() {
+        down(800f, 2550f, 0)
+        move(800f, 2400f, 30)
         move(800f, 2000f, 60)
         up(800f, 1900f, 90)
         assertEquals(emptyList<String>(), canvas)

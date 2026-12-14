@@ -18,6 +18,7 @@ import androidx.input.motionprediction.MotionEventPredictor
 import io.github.artcraftandroid.tooncraft.core.LogLevel
 import io.github.artcraftandroid.tooncraft.core.PenButtonOutcome
 import io.github.artcraftandroid.tooncraft.core.Phase
+import io.github.artcraftandroid.tooncraft.core.PointerAt
 import io.github.artcraftandroid.tooncraft.core.PointerKind
 import io.github.artcraftandroid.tooncraft.core.PointerSample
 import io.github.artcraftandroid.tooncraft.core.PredictedPoint
@@ -180,9 +181,13 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 if (e.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e)
                 val i = e.actionIndex
                 tellPointer(e, i, "down")
+                landedHere.landed(e.getPointerId(i), e.actionMasked == MotionEvent.ACTION_DOWN)
                 // the pointers down now, as the system says: a finger whose lift never came (some
-                // systems keep a three-finger gesture's lifts) is called off before this one lands
-                vm.session.pointersDown((0 until e.pointerCount).map { e.getPointerId(it).toULong() })
+                // systems keep a three-finger gesture's lifts) is called off before this one lands,
+                // and one whose landing never came here (it landed on a bar, or the system took its
+                // swipe in from an edge) counts as down as this one lands
+                val down = (0 until e.pointerCount).map { PointerAt(e.getPointerId(it).toULong(), kind(e, it), e.getX(it), e.getY(it)) }
+                vm.session.pointersDown(e.getPointerId(i).toULong(), down)
                 if (kind(e, i) == PointerKind.PEN) {
                     penStrokes.began(e.deviceId)
                     summedPointer = e.getPointerId(i)
@@ -254,10 +259,14 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                     }
                     else -> send(e, i, if (canceled(e)) Phase.CANCEL else Phase.UP)
                 }
+                // the last pointer that landed here up: the others (on a bar) are heard of no more
+                val unheard = landedHere.lifted(id, (0 until e.pointerCount).map { e.getPointerId(it) })
+                if (unheard.isNotEmpty()) vm.session.pointersLeft(unheard.map { it.toULong() })
             }
             MotionEvent.ACTION_CANCEL -> {
                 // the system took the touch for its own gesture (going home or back): nothing held goes on
                 edgeSwipes.forget()
+                landedHere.cancelled()
                 penStrokes.lifted()?.let { logLine(LogLevel.INFO, "pen", "$it (called off by the system)") }
                 for (i in 0 until e.pointerCount) send(e, i, Phase.CANCEL)
             }
@@ -429,6 +438,9 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
      * back): held back until it is plainly no swipe of the system's, so one never leaves a mark.
      */
     private val edgeSwipes = EdgeSwipes<Taken>()
+
+    /** The pointers that landed on the canvas (see [LandedHere]). */
+    private val landedHere = LandedHere()
 
     // a finger held back at an edge and held still: let go as its wait runs out
     private val edgeTick = Runnable {

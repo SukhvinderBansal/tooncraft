@@ -51,6 +51,16 @@ pub struct PointerEvent {
     pub time: f64,
 }
 
+/// A pointer the system has down as one lands (see [`Touches::expect_landing`]): which, what
+/// kind, and where, in screen units.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct PointerAt {
+    pub id: u64,
+    pub kind: PointerKind,
+    pub x: f32,
+    pub y: f32,
+}
+
 /// The touch settings (Settings › Gestures).
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
 pub struct GestureSettings {
@@ -191,6 +201,9 @@ pub struct Touches {
     pub(crate) time_offset: f64,
     /// What the log is told of the pointers and their strokes.
     log: InputLog,
+    /// The pointer about to land and the pointers the system has down with it (see
+    /// [`Touches::expect_landing`]).
+    landing: Option<(u64, Vec<PointerAt>)>,
 }
 
 impl Touches {
@@ -201,6 +214,9 @@ impl Touches {
 
     /// Takes one event; returns what it did beyond drawing and moving the canvas.
     pub fn handle(&mut self, e: &mut Editor, ev: PointerEvent) -> Option<TouchOutcome> {
+        if ev.phase == Phase::Down {
+            self.land_unheard(ev.id, ev.time);
+        }
         self.log.event(&ev);
         let at = Vec2::new(ev.x, ev.y);
         if !at.is_finite() {
@@ -264,7 +280,13 @@ impl Touches {
     /// that it neither turns the canvas about a place nobody touches nor makes two fingers three.
     /// How many were called off.
     pub fn keep_live(&mut self, e: &mut Editor, live: &[u64], time: f64) -> usize {
-        let stale: Vec<Finger> = self.fingers.iter().filter(|f| !live.contains(&f.id)).copied().collect();
+        self.call_off(e, |id| !live.contains(&id), time)
+    }
+
+    /// The fingers `gone` says, called off at `time` where they last were (the knob's finger
+    /// let go of); how many.
+    fn call_off(&mut self, e: &mut Editor, gone: impl Fn(u64) -> bool, time: f64) -> usize {
+        let stale: Vec<Finger> = self.fingers.iter().filter(|f| gone(f.id)).copied().collect();
         for f in &stale {
             let ev = PointerEvent {
                 id: f.id,
@@ -280,11 +302,66 @@ impl Touches {
             };
             self.handle(e, ev);
         }
-        if self.knob_finger.is_some_and(|id| !live.contains(&id)) {
+        if self.knob_finger.is_some_and(&gone) {
             self.knob_finger = None;
             e.set_knob_alone(false);
         }
         stale.len()
+    }
+
+    /// Pointer `landing` is about to land with `live` down (every pointer of the system's event
+    /// for it, it among them): as it lands, those of them the canvas never heard land are counted
+    /// as down first (see [`Touches::land_unheard`]).
+    pub fn expect_landing(&mut self, landing: u64, live: Vec<PointerAt>) {
+        self.landing = Some((landing, live));
+    }
+
+    /// Pointer `id` lands at `time`: the fingers the system had down with it (see
+    /// [`Touches::expect_landing`]) that the canvas never heard land are counted as down first,
+    /// where they are, beginning nothing, so that the one landing is a second finger (a pinch, a
+    /// stroke called off), never a first one drawing alone. (A finger landed on a bar beside the
+    /// canvas, whose events reach the canvas with the next one landing on it; one whose swipe in
+    /// from the screen's edge the system took.) Their gesture is no tap.
+    fn land_unheard(&mut self, id: u64, time: f64) {
+        let Some((landing, live)) = self.landing.take_if(|(landing, _)| *landing == id) else { return };
+        for p in live {
+            let at = Vec2::new(p.x, p.y);
+            let known = self.fingers.iter().any(|f| f.id == p.id)
+                || self.drawing.is_some_and(|(d, _)| d == p.id)
+                || self.knob_finger == Some(p.id);
+            if p.id == landing || p.kind != PointerKind::Touch || known || !at.is_finite() {
+                continue;
+            }
+            let ev = PointerEvent {
+                id: p.id,
+                phase: Phase::Down,
+                kind: PointerKind::Touch,
+                x: p.x,
+                y: p.y,
+                pressure: 1.0,
+                radius: 0.0,
+                tilt: 0.0,
+                orientation: 0.0,
+                time,
+            };
+            self.log.landed_unheard(&ev, landing);
+            self.fingers.push(Finger { id: p.id, at, from: at });
+            let n = self.fingers.len();
+            match self.tap.as_mut() {
+                Some(t) => {
+                    t.fingers = t.fingers.max(n);
+                    t.moved = true;
+                }
+                None => self.tap = Some(Tap { started: time, fingers: n, moved: true }),
+            }
+        }
+    }
+
+    /// The canvas hears no more of pointers `ids`, though the system has them down still (they
+    /// landed beside it, on a bar, and the last that landed on it lifted: their lifts never come
+    /// here): those counted as fingers are called off at `time`. How many.
+    pub fn left(&mut self, e: &mut Editor, ids: &[u64], time: f64) -> usize {
+        self.call_off(e, |id| ids.contains(&id), time)
     }
 
     /// Whether a finger, the pen or the mouse is down.
@@ -848,6 +925,44 @@ mod tests {
         touch(&mut t, &mut e, 6, Phase::Down, 100.0, 100.0, 2.0);
         assert_eq!(t.keep_live(&mut e, &[6, 7], 2.1), 0);
         assert_eq!(t.fingers.len(), 1);
+    }
+
+    /// A finger the canvas never heard land (on a bar beside it, or swiped in from the screen's
+    /// edge as the system's), down as another lands: the one landing is a second finger, never a
+    /// first one drawing alone. The two pinch the canvas and draw nothing; a quick tap of the two
+    /// undoes nothing (half of it was the bar's); and a finger heard land after the landing was
+    /// told (a held back one let go first) is counted once.
+    #[test]
+    fn a_finger_never_heard_land_makes_the_one_landing_a_second() {
+        let (mut e, mut t) = (editor(), Touches::default());
+        let bar = PointerAt { id: 1, kind: PointerKind::Touch, x: 20.0, y: 150.0 };
+        let landing = PointerAt { id: 2, kind: PointerKind::Touch, x: 200.0, y: 100.0 };
+        t.expect_landing(2, vec![bar, landing]);
+        touch(&mut t, &mut e, 2, Phase::Down, 200.0, 100.0, 0.0);
+        assert_eq!(t.fingers.len(), 2);
+        assert!(t.gesture.is_some() && t.drawing.is_none() && t.waiting.is_none() && t.hold.is_none());
+        let before = e.view().zoom();
+        touch(&mut t, &mut e, 1, Phase::Move, 10.0, 150.0, 0.1);
+        touch(&mut t, &mut e, 2, Phase::Move, 290.0, 100.0, 0.1);
+        assert!(e.view().zoom() / before > 1.3, "the two pinched");
+        touch(&mut t, &mut e, 2, Phase::Up, 290.0, 100.0, 0.2);
+        touch(&mut t, &mut e, 1, Phase::Up, 10.0, 150.0, 0.2);
+        assert!(!painted(&e) && !t.any_down());
+        // a quick tap of the two
+        e.add_drawing();
+        t.expect_landing(4, vec![PointerAt { id: 3, ..bar }, PointerAt { id: 4, ..landing }]);
+        touch(&mut t, &mut e, 4, Phase::Down, 200.0, 100.0, 1.0);
+        touch(&mut t, &mut e, 3, Phase::Up, 20.0, 150.0, 1.05);
+        assert_eq!(touch(&mut t, &mut e, 4, Phase::Up, 200.0, 100.0, 1.1), None);
+        assert!(e.can_undo() && !t.any_down());
+        // a pen, or a pointer heard land since the landing was told, isn't counted again
+        let pen = PointerAt { id: 5, kind: PointerKind::Pen, ..bar };
+        t.expect_landing(7, vec![pen, PointerAt { id: 6, ..bar }, PointerAt { id: 7, ..landing }]);
+        touch(&mut t, &mut e, 6, Phase::Down, 20.0, 150.0, 2.0);
+        touch(&mut t, &mut e, 7, Phase::Down, 200.0, 100.0, 2.0);
+        assert_eq!(t.fingers.iter().map(|f| f.id).collect::<Vec<_>>(), [6, 7]);
+        // (the landing told is used once)
+        assert!(t.landing.is_none());
     }
 
     #[test]
