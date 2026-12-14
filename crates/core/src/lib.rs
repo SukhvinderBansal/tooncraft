@@ -4124,7 +4124,8 @@ mod tests {
         assert_eq!(s.save_trouble(), None);
         assert!(!s.save().unwrap());
         let kept = std::fs::read(&path).unwrap();
-        let half: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let mut half: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        half.sort();
         NO_SPACE.with(|n| n.set(None));
         // the file as last saved; the next project opened saves and leaves as ever
         let next = Session::new();
@@ -4137,7 +4138,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(kept == last_saved);
         assert_eq!(name, "Saved");
-        assert_eq!(half, [std::ffi::OsString::from("Stuck.tsproj")]);
+        // the project and the save before kept beside it: nothing half written
+        assert_eq!(half, [std::ffi::OsString::from("Stuck.tsproj"), std::ffi::OsString::from("Stuck.tsproj.previous")]);
     }
 
     #[test]
