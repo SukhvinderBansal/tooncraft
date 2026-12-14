@@ -1037,6 +1037,11 @@ pub struct Editor {
     /// The pictures the last frame was given were all there for this: what they belong to, the
     /// shown revision, and the scene, symbol clip and frame (see `frame_work`).
     pictures_current: Option<(frame_work::Kept, u64, frame_work::Place)>,
+    /// The layers whose pictures a press called off brought back (a stroke a second finger turned
+    /// into a pinch): until the next press each frame draws them as they are, unpacked at once if
+    /// they were let go of meanwhile, never a stand-in, for the canvas keeps showing what it
+    /// showed for a stand-in's layer, and that was the press's (see [`Editor::cancel_stroke`]).
+    called_off: Vec<Id>,
     /// A plugin's message under way: how things were before its first change, and how many steps
     /// it has taken since (they make one step as it ends; see `plugin_edit`).
     plugin_step: Option<(Snapshot, u32, bool)>,
@@ -1332,6 +1337,7 @@ impl Editor {
             unheard: 0,
             shown_revision: 1,
             pictures_current: None,
+            called_off: Vec::new(),
             plugin_step: None,
             strokes_kept: 0,
             strokes_started: 0,
@@ -3096,6 +3102,8 @@ impl Editor {
     /// or the layer can't be painted (hidden or locked).
     pub fn stroke_begin(&mut self, at: Vec2, pressure: f32) -> bool {
         self.end_stroke();
+        // (a press called off before: the frames since showed what it brought back)
+        self.called_off.clear();
         // while Edit Shape shows, a press on one of its handles is its; any other ends it
         if self.shape_edit.is_some() && self.shape_edit_press(at) {
             return true;
@@ -3890,9 +3898,27 @@ impl Editor {
     }
 
     /// The stroke is called off (a second finger came: a gesture, not a stroke): the editor goes
-    /// back to how it was before it. A fill poured by that finger is taken back too.
+    /// back to how it was before it. A fill poured by that finger is taken back too. The pictures
+    /// it brings back show from the next frame on, whole: one let go of while the press was under
+    /// way (a phone's memory warning, the unpacking budget) is unpacked again at once rather than
+    /// left to a stand-in, under which the canvas kept showing the stroke all through the pinch.
     pub fn cancel_stroke(&mut self) {
+        // the current drawing's pictures as the press left them, to tell which it brings back
+        let shown: Vec<(Id, u64)> = self
+            .current_drawing()
+            .map(|d| d.layers.iter().map(|l| (l.id, l.pixels.stamp())).collect())
+            .unwrap_or_default();
         self.cancel_press();
+        if let Some(d) = self.current_drawing() {
+            let back =
+                d.layers.iter().filter(|l| shown.iter().any(|&(id, stamp)| id == l.id && stamp != l.pixels.stamp()));
+            let ids: Vec<Id> = back.map(|l| l.id).collect();
+            for id in ids {
+                if !self.called_off.contains(&id) {
+                    self.called_off.push(id);
+                }
+            }
+        }
         self.refit_if_due();
     }
 
@@ -5877,11 +5903,12 @@ impl Editor {
                                     .filter(|_| self.liquify_preview(l.id).is_none());
                                 // a layer Liquify works on shows through its map
                                 // (a picture still packed: a clear one in its place until it is unpacked;
-                                // playing, unpacked now: every frame shows whole)
+                                // playing, or brought back by a press called off, unpacked now: every
+                                // frame shows whole)
                                 let pixels = self.liquify_preview(l.id).unwrap_or_else(|| {
                                     if nested.is_some() {
                                         &l.pixels
-                                    } else if self.playing() {
+                                    } else if self.playing() || self.called_off.contains(&l.id) {
                                         tooncraft_engine::unpack::ready_now(&l.pixels)
                                     } else {
                                         tooncraft_engine::unpack::ready_or_placeholder(&l.pixels)

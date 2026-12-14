@@ -404,3 +404,245 @@ fn pointers_down_calls_off_a_finger_the_system_no_longer_has() {
     finger(4, Phase::Down, 600.0, 1.0);
     assert_eq!(s.pointers_down(vec![4, 5]), 0);
 }
+
+/// A 400 × 300 picture as a project's file gives it, packed (unpacked when wanted), an opaque
+/// black square at (150..250, 100..200).
+fn packed_square() -> tooncraft_engine::raster::Raster {
+    use tooncraft_engine::texture::{Texture, encode};
+    let (w, h) = (400u16, 300u16);
+    let mut px = vec![0u8; usize::from(w) * usize::from(h) * 4];
+    for y in 100..200usize {
+        for x in 150..250usize {
+            px[(y * usize::from(w) + x) * 4 + 3] = 255;
+        }
+    }
+    let bytes = encode(&Texture { width: w, height: h, pixels: px }).unwrap();
+    let source = tooncraft_engine::raster::PackedSource {
+        bytes: std::sync::Arc::new(bytes),
+        at: (0, 0),
+        area: (w.into(), h.into()),
+    };
+    tooncraft_engine::raster::Raster::packed(w.into(), h.into(), source)
+}
+
+/// A session on a 400 × 300 project whose one layer's picture is [`packed_square`] (as a file's
+/// pictures come in), fitted to a 1000 × 800 screen, the brush in hand painting red 24 pixels
+/// across, and the canvas's own thread taking a stroke's moves in with its frames (as on Android).
+fn packed_session() -> std::sync::Arc<Session> {
+    let s = Session::new();
+    let mut p = Project::new("p", 400, 300, 24);
+    let l = &mut p.scenes[0].layers[0].drawings[0].layers[0];
+    l.pixels = packed_square();
+    l.untyped = false;
+    s.with(|st| st.editor.open(p, &EditState::default()));
+    s.set_viewport(1000.0, 800.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+    s.fit();
+    s.tap_tool(Tool::Brush);
+    s.with(|st| {
+        st.editor.set_colour(tooncraft_engine::colour::Rgba::from_rgb_hex(0xff0000));
+        st.editor.set_brush_size_px(24.0);
+    });
+    s.shared.frames_take_moves.store(true, std::sync::atomic::Ordering::Release);
+    s
+}
+
+/// The layer's picture as the next frame gathers it (the canvas's frame, the moves waiting taken
+/// in first), and whether it was a stand-in for one not unpacked (the canvas then keeps showing
+/// what it showed for the layer).
+fn frame_picture(s: &Session) -> (tooncraft_engine::raster::Raster, bool) {
+    let id = s.edit(|e| e.current_drawing().map(|d| d.layers[0].id)).unwrap();
+    let (g, _) = crate::gather_away(&s.shared, 0.0, |_| true).expect("gathered");
+    let layer = g.layers.iter().flat_map(tooncraft_engine::layered::Layered::leaves).find(|l| l.id == id);
+    let pixels = layer.expect("the layer shows").pixels.clone();
+    let stand_in = pixels.is_placeholder();
+    (pixels, stand_in)
+}
+
+/// Frames gathered until the layer's picture shows itself (a packed picture's first frames show a
+/// stand-in while the workers unpack it; 5 s at most).
+fn settled(s: &Session) {
+    let began = Instant::now();
+    while frame_picture(s).1 {
+        assert!(began.elapsed() < Duration::from_secs(5), "the picture never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A finger touch on `s` at canvas point `at`, `ago` seconds before now.
+fn finger(s: &Session, id: u64, phase: Phase, at: (f32, f32), ago: f32) {
+    let (x, y) = on_screen(s, at);
+    s.pointer_now(id, phase, PointerKind::Touch, x, y, 1.0, 0.0, 0.0, 0.0, ago);
+}
+
+/// Finger `id` on `s` to canvas point `at`, `ago` seconds before now.
+fn finger_to(s: &Session, id: u64, at: (f32, f32), ago: f32) {
+    s.pointer_moves(id, PointerKind::Touch, vec![PointerSample { ago, ..sample(on_screen(s, at)) }]);
+}
+
+/// The two fingers on `s` apart and turning, in screen units from where they were (`a`, `b`)
+/// as the second landed (`tb` seconds before now): step `k` of twelve, 20 ms apart.
+fn pinch_step(s: &Session, a: (f32, f32), b: (f32, f32), tb: f32, k: u32) {
+    let (ago, d) = (tb - 0.02 * k as f32, k as f32);
+    s.pointer_moves(1, PointerKind::Touch, vec![PointerSample { ago, ..sample((a.0 - 3.0 * d, a.1 + 1.5 * d)) }]);
+    s.pointer_moves(2, PointerKind::Touch, vec![PointerSample { ago, ..sample((b.0 + 3.0 * d, b.1 - 1.5 * d)) }]);
+}
+
+/// The two fingers on `s` lifted where [`pinch_step`] left them.
+fn pinch_lift(s: &Session, a: (f32, f32), b: (f32, f32)) {
+    s.pointer_now(2, Phase::Up, PointerKind::Touch, b.0 + 36.0, b.1 - 18.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+    s.pointer_now(1, Phase::Up, PointerKind::Touch, a.0 - 36.0, a.1 + 18.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+}
+
+fn red(p: [u8; 4]) -> bool {
+    p[3] > 200 && p[0] > 200 && p[1] < 60 && p[2] < 60
+}
+
+/// A tester's phone (a 2.9 GB one, warned of short memory every few seconds) pinched the canvas
+/// with the brush in hand: the first finger's stroke, called off as the second landed, stayed on
+/// the canvas, large and soft, all through the pinch, and went only some seconds later. The
+/// memory warning had let go of the layer's picture as it was before the stroke (the canvas drew
+/// the stroke's instead), the stroke called off brought that picture back still packed, and a
+/// frame shows a picture still packed as a clear stand-in, keeping what the canvas last showed
+/// for the layer: the stroke. One finger down and drawing over the square, a memory warning (or
+/// none), a second finger 0.13 s after the first, both moving as a pinch, both up: from the second
+/// finger's landing on, every frame shows the layer's own picture, whole and without the stroke;
+/// after, the picture is as it was and no undo step was added.
+#[test]
+fn a_stroke_a_second_finger_calls_off_shows_in_no_frame_from_its_landing_on() {
+    for warned in [false, true] {
+        let s = packed_session();
+        let before = s.edit(|e| e.current_drawing().map(|d| d.layers[0].pixels.clone())).unwrap();
+        // the picture shown (and so unpacked) before the stroke
+        settled(&s);
+        // the first finger lands left of the square and draws across it, 15 ms a move (taken in
+        // by the frames)
+        let t0 = 0.5f32;
+        assert_eq!(s.pointers_down(vec![1]), 0);
+        finger(&s, 1, Phase::Down, (160.0, 150.0), t0);
+        for k in 1..=8 {
+            finger_to(&s, 1, (160.0 + 10.0 * k as f32, 150.0), t0 - 0.015 * k as f32);
+            if k % 4 == 0 {
+                let _ = frame_picture(&s);
+            }
+        }
+        assert!(s.edit(|e| e.painting()), "the first finger's stroke is under way");
+        let (shown, _) = frame_picture(&s);
+        assert!(red(shown.pixel_at(200, 150)), "the stroke shows before the second finger lands");
+        if warned {
+            // the system is short of memory (the phone's log: level 15, its pictures let go of)
+            let _ = s.trim_memory(15);
+        }
+        // the second finger, 0.13 s after the first: the stroke is called off
+        let tb = t0 - 0.13;
+        assert_eq!(s.pointers_down(vec![1, 2]), 0);
+        finger(&s, 2, Phase::Down, (300.0, 150.0), tb);
+        assert!(!s.edit(|e| e.painting()), "warned {warned}: the stroke is called off as the second finger lands");
+        let mut frames = Vec::new();
+        let (shown, stand_in) = frame_picture(&s);
+        frames.push((stand_in, red(shown.pixel_at(200, 150)), shown.pixel_at(200, 150)[3]));
+        // the pinch: the fingers apart and turning
+        let (a, b) = (on_screen(&s, (240.0, 150.0)), on_screen(&s, (300.0, 150.0)));
+        for k in 1..=12 {
+            pinch_step(&s, a, b, tb, k);
+            if k % 3 == 0 {
+                let (shown, stand_in) = frame_picture(&s);
+                frames.push((stand_in, red(shown.pixel_at(200, 150)), shown.pixel_at(200, 150)[3]));
+            }
+        }
+        pinch_lift(&s, a, b);
+        let (shown, stand_in) = frame_picture(&s);
+        frames.push((stand_in, red(shown.pixel_at(200, 150)), shown.pixel_at(200, 150)[3]));
+        eprintln!("warned {warned}: frames from the second finger on (stand-in, red, alpha): {frames:?}");
+        // every frame: the picture itself (no stand-in), the square there, no stroke
+        assert!(
+            frames.iter().all(|&(stand_in, red, alpha)| !stand_in && !red && alpha == 255),
+            "warned {warned}: {frames:?}"
+        );
+        // the picture as it was, no undo step
+        let after = s.edit(|e| e.current_drawing().map(|d| d.layers[0].pixels.clone())).unwrap();
+        assert!(after == before, "warned {warned}: the picture changed");
+        assert!(!s.edit(|e| e.can_undo()), "warned {warned}: an undo step was added");
+    }
+}
+
+/// With finger drawing on (as it is unless Settings turns it off), one finger alone still draws:
+/// it lays its stroke over the square, every frame while it draws shows it, and lifting keeps it
+/// as an undo step.
+#[test]
+fn one_finger_alone_still_draws() {
+    let s = packed_session();
+    assert!(s.with(|st| st.touches.settings.finger_drawing));
+    let before = s.edit(|e| e.current_drawing().map(|d| d.layers[0].pixels.clone())).unwrap();
+    settled(&s);
+    let t0 = 0.5f32;
+    assert_eq!(s.pointers_down(vec![1]), 0);
+    finger(&s, 1, Phase::Down, (160.0, 150.0), t0);
+    let mut shown_red = Vec::new();
+    for k in 1..=12 {
+        finger_to(&s, 1, (160.0 + 10.0 * k as f32, 150.0), t0 - 0.02 * k as f32);
+        if k % 4 == 0 {
+            let (shown, stand_in) = frame_picture(&s);
+            // (two moves behind the finger)
+            shown_red.push(!stand_in && red(shown.pixel_at(140 + 10 * k, 150)));
+        }
+    }
+    finger(&s, 1, Phase::Up, (280.0, 150.0), 0.0);
+    let (shown, stand_in) = frame_picture(&s);
+    assert_eq!(shown_red, [true; 3], "every frame while it drew showed the stroke reaching the finger");
+    assert!(!stand_in && red(shown.pixel_at(200, 150)) && red(shown.pixel_at(270, 150)));
+    let after = s.edit(|e| e.current_drawing().map(|d| d.layers[0].pixels.clone())).unwrap();
+    assert!(after != before && red(after.pixel_at(200, 150)));
+    assert!(s.edit(|e| e.can_undo()), "the stroke is an undo step");
+}
+
+/// As [`a_stroke_a_second_finger_calls_off_shows_in_no_frame_from_its_landing_on`], through the
+/// canvas's own drawing (a GPU without a window; none there, skipped): after a memory warning
+/// mid-stroke, no frame drawn from the second finger's landing on shows the stroke where it was,
+/// and each shows the square there.
+#[test]
+fn no_frame_drawn_after_a_second_finger_shows_the_stroke_it_called_off() {
+    use crate::undo_frames_tests::{at, dark, frame, red, target};
+    use tooncraft_gpu::{Gpu, Renderer, wgpu};
+    let Some(gpu) = Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok() else { return };
+    let size = (1000, 800);
+    let s = packed_session();
+    let mut r = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let out = target(&gpu, size);
+    let shows = |r: &mut Renderer| {
+        let px = frame(&s, &gpu, r, &out, size);
+        let p = at(&s, &px, size, 200.0, 150.0);
+        (red(p), dark(p))
+    };
+    // the square before the stroke (once the workers have unpacked its picture)
+    let began = Instant::now();
+    while shows(&mut r) != (false, true) {
+        assert!(began.elapsed() < Duration::from_secs(5), "the square never showed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let t0 = 0.5f32;
+    assert_eq!(s.pointers_down(vec![1]), 0);
+    finger(&s, 1, Phase::Down, (160.0, 150.0), t0);
+    for k in 1..=8 {
+        finger_to(&s, 1, (160.0 + 10.0 * k as f32, 150.0), t0 - 0.015 * k as f32);
+        if k % 4 == 0 {
+            let _ = shows(&mut r);
+        }
+    }
+    assert_eq!(shows(&mut r), (true, false), "the stroke under way shows over the square");
+    let _ = s.trim_memory(15);
+    let tb = t0 - 0.13;
+    assert_eq!(s.pointers_down(vec![1, 2]), 0);
+    finger(&s, 2, Phase::Down, (300.0, 150.0), tb);
+    let mut drawn = vec![shows(&mut r)];
+    let (a, b) = (on_screen(&s, (240.0, 150.0)), on_screen(&s, (300.0, 150.0)));
+    for k in 1..=12 {
+        pinch_step(&s, a, b, tb, k);
+        if k % 3 == 0 {
+            drawn.push(shows(&mut r));
+        }
+    }
+    pinch_lift(&s, a, b);
+    drawn.push(shows(&mut r));
+    eprintln!("frames drawn from the second finger on (red, the square): {drawn:?}");
+    assert!(drawn.iter().all(|&d| d == (false, true)), "{drawn:?}");
+}

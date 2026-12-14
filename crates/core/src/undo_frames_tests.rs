@@ -90,7 +90,7 @@ fn brush(s: &Session, kind: Kind, size: f32) {
 
 const MB: u64 = 1 << 20;
 
-fn target(gpu: &Gpu, size: (u32, u32)) -> wgpu::Texture {
+pub(crate) fn target(gpu: &Gpu, size: (u32, u32)) -> wgpu::Texture {
     gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("test target"),
         size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -104,7 +104,7 @@ fn target(gpu: &Gpu, size: (u32, u32)) -> wgpu::Texture {
 }
 
 /// One frame of `s` drawn into `out` as the app draws it, read back.
-fn frame(s: &Session, gpu: &Gpu, r: &mut Renderer, out: &wgpu::Texture, size: (u32, u32)) -> Vec<u8> {
+pub(crate) fn frame(s: &Session, gpu: &Gpu, r: &mut Renderer, out: &wgpu::Texture, size: (u32, u32)) -> Vec<u8> {
     let view = out.create_view(&wgpu::TextureViewDescriptor::default());
     let commands = s.render(r, &gpu.device, &gpu.queue, &view, size);
     let done = gpu.queue.submit([commands]);
@@ -113,18 +113,18 @@ fn frame(s: &Session, gpu: &Gpu, r: &mut Renderer, out: &wgpu::Texture, size: (u
 }
 
 /// The pixel of `px` (a target `size` wide) where canvas point `x`, `y` shows.
-fn at(s: &Session, px: &[u8], size: (u32, u32), x: f32, y: f32) -> [u8; 4] {
+pub(crate) fn at(s: &Session, px: &[u8], size: (u32, u32), x: f32, y: f32) -> [u8; 4] {
     let m = s.view_map();
     let (sx, sy) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
     let i = ((sy as u32 * size.0 + sx as u32) * 4) as usize;
     [px[i], px[i + 1], px[i + 2], px[i + 3]]
 }
 
-fn dark(p: [u8; 4]) -> bool {
+pub(crate) fn dark(p: [u8; 4]) -> bool {
     p[0] < 70 && p[1] < 70 && p[2] < 70
 }
 
-fn red(p: [u8; 4]) -> bool {
+pub(crate) fn red(p: [u8; 4]) -> bool {
     p[0] > 170 && p[1] < 90 && p[2] < 90
 }
 
