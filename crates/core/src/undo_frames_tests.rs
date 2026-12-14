@@ -391,11 +391,16 @@ struct Redrawn {
     frames: usize,
     /// Frames without the square.
     lacking: usize,
+    /// Frames still showing the stroke undone.
+    stroked: usize,
     slowest_ms: f64,
-    /// When the stroke undone was first gone (ms after the undo).
-    gone_ms: Option<f64>,
+    /// When the first frame after the undo was drawn (ms after the undo).
+    first_ms: f64,
     /// How often the picture was drawn again after the undo.
     redrawn: usize,
+    /// The longest the session kept a touch (or any other call) waiting while the frames were
+    /// drawn (ms).
+    held_ms: f64,
 }
 
 /// The tester's case modelled at `zoom`: a vector layer read from a file, drawn on, the app sent out
@@ -429,49 +434,74 @@ fn undo_to_a_picture_still_to_draw(gpu: &Gpu, zoom: f32, drawn_between: bool) ->
     let began = Instant::now();
     assert!(s.undo());
     let undo_ms = began.elapsed().as_secs_f64() * 1000.0;
-    let (mut frames, mut lacking, mut slowest_ms, mut gone_ms) = (0, 0, 0.0f64, None);
-    loop {
-        let t = Instant::now();
-        let px = frame(&s, gpu, &mut r, &out, size);
-        slowest_ms = slowest_ms.max(t.elapsed().as_secs_f64() * 1000.0);
-        frames += 1;
-        if !dark(at(&s, &px, size, 690.0, 830.0)) {
-            lacking += 1;
+    let (mut frames, mut lacking, mut stroked, mut slowest_ms, mut first_ms) = (0, 0, 0, 0.0f64, None);
+    let drawing = std::sync::atomic::AtomicBool::new(true);
+    let held_ms = std::thread::scope(|scope| {
+        // a touch now and then while the frames are drawn: how long the session keeps it waiting
+        let toucher = scope.spawn(|| {
+            let mut longest = Duration::ZERO;
+            while drawing.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = Instant::now();
+                let _ = s.view_map();
+                longest = longest.max(t.elapsed());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            longest.as_secs_f64() * 1000.0
+        });
+        loop {
+            let t = Instant::now();
+            let px = frame(&s, gpu, &mut r, &out, size);
+            slowest_ms = slowest_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+            first_ms.get_or_insert(began.elapsed().as_secs_f64() * 1000.0);
+            frames += 1;
+            if !dark(at(&s, &px, size, 690.0, 830.0)) {
+                lacking += 1;
+            }
+            if red(at(&s, &px, size, 760.0, 760.0)) {
+                stroked += 1;
+            }
+            let settled = !s.wants_frames() && !tooncraft_engine::unpack::unpacking();
+            if (settled && began.elapsed() > SLOW_DRAW * 2) || began.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
         }
-        if gone_ms.is_none() && !red(at(&s, &px, size, 760.0, 760.0)) {
-            gone_ms = Some(began.elapsed().as_secs_f64() * 1000.0);
-        }
-        let settled = !s.wants_frames() && !tooncraft_engine::unpack::unpacking();
-        if (settled && began.elapsed() > SLOW_DRAW * 2) || began.elapsed() > Duration::from_secs(10) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(8));
-    }
+        drawing.store(false, std::sync::atomic::Ordering::Relaxed);
+        toucher.join().unwrap()
+    });
     let redrawn = draws.load(std::sync::atomic::Ordering::Relaxed) - drawn_before;
-    Redrawn { undo_ms, frames, lacking, slowest_ms, gone_ms, redrawn }
+    Redrawn { undo_ms, frames, lacking, stroked, slowest_ms, first_ms: first_ms.unwrap_or(0.0), redrawn, held_ms }
 }
 
 /// The tester's case modelled (a low-end phone's canvas showed nothing for two seconds after each
-/// undo): the picture an undo brings back is drawn again from its shapes on a worker, taking
-/// 300 ms. At 100 % and at 200 % (the layer drawn sharp), undone once back on the screen with
-/// frames drawn (as the tester did) and straight after the renderer let go of what it keeps (no
-/// frame between), every frame meanwhile shows the square (the layer's last picture stays until
-/// the one brought back is drawn), no frame waits for the drawing, the undo itself is quick, the
-/// picture is drawn again once, and once drawn the stroke undone is gone.
+/// undo): the picture an undo brings back is drawn again from its shapes, taking 300 ms. At 100 %
+/// and at 200 % (the layer drawn sharp), undone once back on the screen with frames drawn (as the
+/// tester did) and straight after the renderer let go of what it keeps (no frame between): the
+/// undo itself is quick; the first frame after it waits for the drawing (once, 300 ms) and from it
+/// on every frame shows the picture brought back, the square there and the stroke undone gone
+/// (none shows the layer's last picture meanwhile); the picture is drawn again once; and the
+/// session is let go of while it is drawn, so that no touch waits for it.
 #[test]
-fn an_undo_bringing_back_a_picture_still_to_draw_keeps_showing_the_last_one() {
+fn an_undo_bringing_back_a_picture_still_to_draw_shows_it_from_the_first_frame() {
     let Some(gpu) = Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok() else { return };
     let mut trouble = Vec::new();
     for (zoom, drawn_between) in [(1.0, true), (1.0, false), (2.0, true), (2.0, false)] {
         let a = undo_to_a_picture_still_to_draw(&gpu, zoom, drawn_between);
         let case = if drawn_between { "frames drawn between" } else { "no frame between" };
         eprintln!(
-            "at {zoom}, {case}: undo {:.1} ms; {} frames after it, {} without the square, the slowest {:.1} ms; the \
-             stroke gone {:?} ms on; the picture drawn again {} times",
-            a.undo_ms, a.frames, a.lacking, a.slowest_ms, a.gone_ms, a.redrawn
+            "at {zoom}, {case}: undo {:.1} ms; {} frames after it, the first {:.0} ms on, {} without the square, {} \
+             with the stroke undone, the slowest {:.1} ms; the picture drawn again {} times; a touch kept waiting \
+             {:.1} ms at most",
+            a.undo_ms, a.frames, a.first_ms, a.lacking, a.stroked, a.slowest_ms, a.redrawn, a.held_ms
         );
-        let gone_after_draw = a.gone_ms.is_some_and(|ms| ms >= 250.0);
-        if a.redrawn != 1 || a.lacking > 0 || !gone_after_draw || a.undo_ms >= 100.0 || a.slowest_ms >= 200.0 {
+        let draw_ms = SLOW_DRAW.as_secs_f64() * 1000.0;
+        if a.redrawn != 1
+            || a.lacking > 0
+            || a.stroked > 0
+            || a.undo_ms >= 100.0
+            || a.slowest_ms >= draw_ms + 200.0
+            || a.held_ms >= 100.0
+        {
             trouble.push(format!("at {zoom}, {case}: {a:?}"));
         }
     }

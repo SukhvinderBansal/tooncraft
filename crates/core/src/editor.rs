@@ -1039,11 +1039,13 @@ pub struct Editor {
     /// The pictures the last frame was given were all there for this: what they belong to, the
     /// shown revision, and the scene, symbol clip and frame (see `frame_work`).
     pictures_current: Option<(frame_work::Kept, u64, frame_work::Place)>,
-    /// The layers whose pictures a press called off brought back (a stroke a second finger turned
-    /// into a pinch): until the next press each frame draws them as they are, unpacked at once if
-    /// they were let go of meanwhile, never a stand-in, for the canvas keeps showing what it
-    /// showed for a stand-in's layer, and that was the press's (see [`Editor::cancel_stroke`]).
-    called_off: Vec<Id>,
+    /// The layers whose pictures a press called off (a stroke a second finger turned into a
+    /// pinch), an undo or a redo brought back: until the next press each frame draws them as they
+    /// are, unpacked at once if they were let go of meanwhile (away from the session: see
+    /// `frame_work`), never a stand-in, for the canvas keeps showing what it showed for a
+    /// stand-in's layer, and that was the picture before (see [`Editor::cancel_stroke`],
+    /// [`Editor::restore`]).
+    brought_back: std::collections::HashSet<Id>,
     /// A plugin's message under way: how things were before its first change, and how many steps
     /// it has taken since (they make one step as it ends; see `plugin_edit`).
     plugin_step: Option<(Snapshot, u32, bool)>,
@@ -1097,6 +1099,12 @@ pub(crate) fn open_clip_of(project: &Project, scene: usize, symbol: Option<Id>) 
         Some(id) => project.symbol(id).map(|s| &*s.clip),
         None => project.scenes.get(scene),
     }
+}
+
+/// Each drawing layer's picture's stamp in `project` (the scenes' and the symbol clips'), by the
+/// layer's id: two the same hold the same pixels.
+fn picture_stamps(project: &Project) -> std::collections::HashMap<Id, u64> {
+    project.drawing_layers().map(|l| (l.id, l.pixels.stamp())).collect()
 }
 
 /// Moves the end of drawing `i` of `row` by `frames` (see [`Editor::retime_to`]).
@@ -1340,7 +1348,7 @@ impl Editor {
             unheard: 0,
             shown_revision: 1,
             pictures_current: None,
-            called_off: Vec::new(),
+            brought_back: std::collections::HashSet::new(),
             plugin_step: None,
             strokes_kept: 0,
             strokes_started: 0,
@@ -1543,7 +1551,11 @@ impl Editor {
         keys::KeyPick { menu: None, ..self.key_pick.clone() }
     }
 
+    /// Brings back how things were at `s`: an undo, a redo, or a press called off. The pictures
+    /// it brings back show from the next frame on, whole (see `brought_back`).
     fn restore(&mut self, s: Snapshot) {
+        // the pictures as they are, to tell which come back
+        let stamps = picture_stamps(&self.project);
         // the drawing layer chosen stays chosen wherever it is now (it goes by what it is)
         let chosen = self.current_drawing().and_then(|d| d.layers.get(self.selected_drawing_layer())).map(|l| l.id);
         // folding a group is no step: it stays as it is
@@ -1592,6 +1604,12 @@ impl Editor {
         if self.open_symbol() == open {
             self.keep_content_in_view(self.origin(open) - origin);
         }
+        // a picture that comes back may have been let go of meanwhile (a phone short of memory,
+        // the unpacking budget): a stand-in in its place would leave the canvas showing the one
+        // it took the place of until it is unpacked
+        let back = self.project.drawing_layers().filter(|l| stamps.get(&l.id) != Some(&l.pixels.stamp()));
+        let ids: Vec<Id> = back.map(|l| l.id).collect();
+        self.brought_back.extend(ids);
         self.changed();
     }
 
@@ -3105,8 +3123,9 @@ impl Editor {
     /// or the layer can't be painted (hidden or locked).
     pub fn stroke_begin(&mut self, at: Vec2, pressure: f32) -> bool {
         self.end_stroke();
-        // (a press called off before: the frames since showed what it brought back)
-        self.called_off.clear();
+        // (a press called off, an undo or a redo before: the frames since showed what it brought
+        // back)
+        self.brought_back.clear();
         // while Edit Shape shows, a press on one of its handles is its; any other ends it
         if self.shape_edit.is_some() && self.shape_edit_press(at) {
             return true;
@@ -3916,11 +3935,7 @@ impl Editor {
             let back =
                 d.layers.iter().filter(|l| shown.iter().any(|&(id, stamp)| id == l.id && stamp != l.pixels.stamp()));
             let ids: Vec<Id> = back.map(|l| l.id).collect();
-            for id in ids {
-                if !self.called_off.contains(&id) {
-                    self.called_off.push(id);
-                }
-            }
+            self.brought_back.extend(ids);
         }
         self.refit_if_due();
     }
@@ -5801,6 +5816,33 @@ impl Editor {
         self.frame_layers_at(self.frame)
     }
 
+    /// How many layers' pictures are drawn whole until the next press (see `brought_back`).
+    #[cfg(test)]
+    pub(crate) fn brought_back_count(&self) -> usize {
+        self.brought_back.len()
+    }
+
+    /// The pictures brought back (see `brought_back`) that the frame shown now draws still packed:
+    /// for the frame's work to unpack away from the session (see `frame_work`).
+    fn brought_back_packed(&self) -> Vec<std::sync::Arc<tooncraft_engine::raster::Packed>> {
+        if self.brought_back.is_empty() {
+            return Vec::new();
+        }
+        let Some(clip) = self.clip() else { return Vec::new() };
+        clip.layers
+            .iter()
+            .filter_map(|row| row.drawing_at(self.frame).and_then(|j| row.drawings.get(j)))
+            .flat_map(|d| &d.layers)
+            .filter(|l| self.brought_back.contains(&l.id))
+            // (as the frame reads them: not a symbol's or a layer under effects the GPU runs,
+            // whose pictures it never reads, nor one Liquify shows through its map)
+            .filter(|l| {
+                l.symbol.is_none() && self.effects.nested(l.id).is_none() && self.liquify_preview(l.id).is_none()
+            })
+            .filter_map(|l| l.pixels.packed_part().filter(|p| !p.is_unpacked()))
+            .collect()
+    }
+
     /// The frame `frame` of the open clip as it shows (see [`Editor::render_frame`]), with the
     /// pictures kept as they are.
     fn frame_layers_at(&self, frame: u32) -> Frame<'_> {
@@ -5914,12 +5956,12 @@ impl Editor {
                                     .filter(|_| self.liquify_preview(l.id).is_none());
                                 // a layer Liquify works on shows through its map
                                 // (a picture still packed: a clear one in its place until it is unpacked;
-                                // playing, or brought back by a press called off, unpacked now: every
-                                // frame shows whole)
+                                // playing, or brought back by a press called off, an undo or a redo,
+                                // unpacked now: every frame shows whole)
                                 let pixels = self.liquify_preview(l.id).unwrap_or_else(|| {
                                     if nested.is_some() {
                                         &l.pixels
-                                    } else if self.playing() || self.called_off.contains(&l.id) {
+                                    } else if self.playing() || self.brought_back.contains(&l.id) {
                                         tooncraft_engine::unpack::ready_now(&l.pixels)
                                     } else {
                                         tooncraft_engine::unpack::ready_or_placeholder(&l.pixels)

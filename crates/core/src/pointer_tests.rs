@@ -784,3 +784,108 @@ fn a_finger_on_a_bar_is_held_no_longer_than_the_canvas_hears_of_it() {
         );
     }
 }
+
+/// What a frame showed at (200, 150) after an undo or a redo: a stand-in, red, its alpha.
+fn looked(s: &Session) -> (bool, bool, u8) {
+    let (shown, stand_in) = frame_picture(s);
+    let p = shown.pixel_at(200, 150);
+    (stand_in, red(p), p[3])
+}
+
+/// A finger's stroke across the square on `s` from (160, 150) to (240, 150), lifted and kept.
+fn kept_stroke(s: &Session) {
+    assert_eq!(s.pointers_down(1, vec![touch_at(s, 1, (160.0, 150.0))]), 0);
+    finger(s, 1, Phase::Down, (160.0, 150.0), 0.5);
+    for k in 1..=8 {
+        finger_to(s, 1, (160.0 + 10.0 * k as f32, 150.0), 0.5 - 0.03 * k as f32);
+    }
+    finger(s, 1, Phase::Up, (240.0, 150.0), 0.0);
+}
+
+/// A tester's phone short of memory (warned every few seconds): an undo brought back the layer's
+/// picture from before the stroke, which a warning had let go of, and the frames drew a clear
+/// stand-in for it until it was unpacked again, under which the canvas keeps what it last showed
+/// for the layer: the stroke undone stayed in sight meanwhile. A finger's stroke over the square,
+/// kept; a memory warning (or none); an undo: from the undo on, every frame shows the picture it
+/// brings back, whole (the square there, no stroke). A redo (after another warning, or none)
+/// likewise shows the stroke from its first frame; the next press ends it.
+#[test]
+fn an_undo_or_a_redo_shows_what_it_brings_back_from_its_first_frame() {
+    let mut trouble = Vec::new();
+    for warned in [false, true] {
+        let s = packed_session();
+        let before = layer_picture(&s);
+        settled(&s);
+        kept_stroke(&s);
+        let (shown, _) = frame_picture(&s);
+        assert!(red(shown.pixel_at(200, 150)), "warned {warned}: the stroke shows");
+        assert!(s.edit(|e| e.can_undo()));
+        if warned {
+            let _ = s.trim_memory(15);
+        }
+        assert!(s.undo());
+        let undone: Vec<_> = (0..4).map(|_| looked(&s)).collect();
+        if warned {
+            let _ = s.trim_memory(15);
+        }
+        assert!(s.redo());
+        let redone: Vec<_> = (0..4).map(|_| looked(&s)).collect();
+        // the next press: the pictures come as they are unpacked again
+        let kept = s.edit(|e| e.brought_back_count());
+        assert!(s.undo());
+        assert!(layer_picture(&s) == before);
+        kept_stroke(&s);
+        let after_press = s.edit(|e| e.brought_back_count());
+        eprintln!(
+            "warned {warned}: frames after the undo {undone:?}, after the redo {redone:?} (stand-in, red, alpha); \
+             {kept} layer(s) drawn whole until the next press, {after_press} after it"
+        );
+        if !undone.iter().all(|&(stand_in, red, alpha)| !stand_in && !red && alpha == 255) {
+            trouble.push(format!("warned {warned}: after the undo {undone:?}"));
+        }
+        if !redone.iter().all(|&(stand_in, red, _)| !stand_in && red) {
+            trouble.push(format!("warned {warned}: after the redo {redone:?}"));
+        }
+        if kept == 0 || after_press != 0 {
+            trouble.push(format!("warned {warned}: {kept} drawn whole until the press, {after_press} after"));
+        }
+    }
+    assert!(trouble.is_empty(), "{trouble:#?}");
+}
+
+/// As [`an_undo_or_a_redo_shows_what_it_brings_back_from_its_first_frame`], through the canvas's
+/// own drawing (a GPU without a window; none there, skipped): after a memory warning, no frame
+/// drawn from an undo on shows the stroke it took back, each shows the square there, and from a
+/// redo on each shows the stroke again.
+#[test]
+fn no_frame_drawn_after_an_undo_shows_the_stroke_it_took_back() {
+    use crate::undo_frames_tests::{at, dark, frame, red, target};
+    use tooncraft_gpu::{Gpu, Renderer, wgpu};
+    let Some(gpu) = Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok() else { return };
+    let size = (1000, 800);
+    let s = packed_session();
+    let mut r = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let out = target(&gpu, size);
+    let shows = |r: &mut Renderer| {
+        let px = frame(&s, &gpu, r, &out, size);
+        let p = at(&s, &px, size, 200.0, 150.0);
+        (red(p), dark(p))
+    };
+    // the square before the stroke (once the workers have unpacked its picture)
+    let began = Instant::now();
+    while shows(&mut r) != (false, true) {
+        assert!(began.elapsed() < Duration::from_secs(5), "the square never showed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kept_stroke(&s);
+    assert_eq!(shows(&mut r), (true, false), "the stroke shows over the square");
+    let _ = s.trim_memory(15);
+    assert!(s.undo());
+    let undone: Vec<_> = (0..6).map(|_| shows(&mut r)).collect();
+    let _ = s.trim_memory(15);
+    assert!(s.redo());
+    let redone: Vec<_> = (0..6).map(|_| shows(&mut r)).collect();
+    eprintln!("frames drawn after the undo {undone:?}, after the redo {redone:?} (red, the square)");
+    assert!(undone.iter().all(|&d| d == (false, true)), "after the undo {undone:?}");
+    assert!(redone.iter().all(|&d| d == (true, false)), "after the redo {redone:?}");
+}

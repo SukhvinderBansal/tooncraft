@@ -11,17 +11,22 @@
 //! canvas, the picture of the clips a symbol was entered from is made on a thread of its own, see
 //! `context_ahead`: no frame waits for it.)
 //!
+//! The pictures a press called off, an undo or a redo brought back (see `Editor::brought_back`)
+//! are drawn whole, never a stand-in: one of them the frame shows still packed is unpacked by the
+//! work too, so that the session isn't held while it is.
+//!
 //! What changed meanwhile is drawn by the next frame: the frame is drawn for the session as it was
 //! when its work was taken, a picture made from what changed since shows for that one frame, one
 //! no longer wanted is dropped, a picture the work didn't make shows as it was (and the frame is
 //! owed again), and pictures made for a project, symbols or effects let go of meanwhile (a project
 //! opened, a symbol changed, memory trimmed) aren't taken in.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tooncraft_engine::effects::EffectCache;
 use tooncraft_engine::project::{Clip, Id, Project};
-use tooncraft_engine::raster::Raster;
+use tooncraft_engine::raster::{Packed, Raster};
 use tooncraft_engine::symbol::SymbolPictures;
 
 use super::liquify::LiquifyWork;
@@ -71,6 +76,8 @@ pub(crate) struct FrameWork {
     pictures: Option<Pictures>,
     liquify: Option<LiquifyWork>,
     lift: Option<LiftWork>,
+    /// The pictures brought back that the frame shows still packed, to unpack.
+    unpack: Vec<Arc<Packed>>,
 }
 
 /// What the frame's symbols, effects and symbol context are made from: a copy of the project's
@@ -128,6 +135,9 @@ impl FrameWork {
         }
         if let Some(w) = self.lift.as_mut() {
             w.run();
+        }
+        if !self.unpack.is_empty() {
+            tooncraft_engine::unpack::unpack_now(std::mem::take(&mut self.unpack));
         }
     }
 }
@@ -202,6 +212,7 @@ impl Editor {
         }
         work.liquify = self.liquify_work();
         work.lift = self.lift_work();
+        work.unpack = self.brought_back_packed();
         work
     }
 
@@ -211,7 +222,7 @@ impl Editor {
     /// it is up to date (else another is owed: something it shows wasn't made, or the clip has
     /// moved on).
     pub(crate) fn frame_after(&mut self, work: FrameWork) -> (Frame<'_>, bool) {
-        let FrameWork { kept, revision: _, shown, reused, place, pictures, liquify, lift } = work;
+        let FrameWork { kept, revision: _, shown, reused, place, pictures, liquify, lift, unpack: _ } = work;
         let ours = kept.project == self.kept.project;
         let (scene, open, now) = (self.scene, self.open_symbol(), self.frame);
         let frame = if ours && (place.0, place.1) == (scene, open) { place.2 } else { now };
