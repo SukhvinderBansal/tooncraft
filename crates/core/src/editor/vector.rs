@@ -8,7 +8,7 @@ use tooncraft_engine::fill::VectorFillMode;
 use tooncraft_engine::geom::{IRect, Vec2};
 use tooncraft_engine::paint::{PaintMode, StrokePaint};
 use tooncraft_engine::project::Project;
-use tooncraft_engine::raster::{Raster, TILE};
+use tooncraft_engine::raster::{Raster, TILE, quarter_round};
 use tooncraft_engine::transform::Transform;
 use tooncraft_engine::vector::live::LiveLine;
 use tooncraft_engine::vector::path::Subpath;
@@ -71,18 +71,20 @@ impl VectorStroke {
         let (w, h) = (layer.width(), layer.height());
         // the shape is the stamps' cover, laid dry (a wet brush's mix has nothing to pick up there)
         let dry = BrushSettings { wetness: 0.0, ..brush.clone() };
-        // (a cut reaches all the layer shows past the page, as the pixel eraser does: a line may
-        // run on anywhere there)
-        let stamper = (kind != VectorKind::Line).then(|| {
-            let s = StrokePaint::new(&Raster::new(w, h), Rgba::BLACK, 1.0, &dry, PaintMode::Paint);
-            if kind == VectorKind::Erase { s.reaching_whole() } else { s }
-        });
+        // the stamps lie as far past the page as the layer's pixels may (its reach) and a quarter
+        // page past each edge (a canvas too large to keep pixels past it too): a shape runs on
+        // past the edge as a line does, and a cut reaches all the layer shows past the page, as
+        // the pixel eraser does. (Only the tiles the stamps reach are kept and traced: a stroke
+        // far off past that lays nothing more there.)
+        let stamp = Raster::new(w, h).reaching(quarter_round(w, h).union(layer.reach()));
+        let stamper = (kind != VectorKind::Line)
+            .then(|| StrokePaint::new(&stamp, Rgba::BLACK, 1.0, &dry, PaintMode::Paint).reaching_whole());
         let colour = brush_colour(colours.0, brush, strength);
         VectorStroke {
             kind,
             points: Vec::new(),
             live: LiveLine::new(width, brush.line_cap, brush.line_join),
-            stamp: Raster::new(w, h),
+            stamp,
             stamper,
             base: layer.clone(),
             colour,
@@ -525,6 +527,10 @@ mod speed_tests;
 #[cfg(test)]
 #[path = "vector_tap_tests.rs"]
 mod tap_tests;
+
+#[cfg(test)]
+#[path = "vector_edge_tests.rs"]
+mod edge_tests;
 
 #[cfg(test)]
 mod tests {

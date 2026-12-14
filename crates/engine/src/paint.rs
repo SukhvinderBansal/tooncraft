@@ -576,6 +576,18 @@ impl StrokePaint {
         &self.before
     }
 
+    /// The memory its coverage holds (bytes): a place for each tile it may paint and the masks and
+    /// colours of those it painted (not its picture before, shared with the layer's).
+    pub fn held_bytes(&self) -> u64 {
+        let slot = std::mem::size_of::<Option<Box<[f32]>>>();
+        let masks = |m: &Mask| m.len() * slot + m.iter().flatten().count() * MASK_LEN * 4;
+        let second = self.second.as_ref().map_or(0, |(m, _, _)| masks(m));
+        let colours = self.colours.as_ref().map_or(0, |c| {
+            c.len() * std::mem::size_of::<Option<Box<[[f32; 3]]>>>() + c.iter().flatten().count() * MASK_LEN * 12
+        });
+        (masks(&self.mask) + second + colours + self.changed_tiles.len()) as u64
+    }
+
     /// Everything the stroke has touched so far.
     pub fn touched(&self) -> IRect {
         self.touched

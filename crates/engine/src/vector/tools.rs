@@ -8,7 +8,7 @@ use i_overlay::string::clip::ClipRule;
 
 use crate::colour::Rgba;
 use crate::geom::{IRect, Vec2};
-use crate::raster::Raster;
+use crate::raster::{Raster, TILE, tile_rect};
 use crate::vector::boolean::{self, Pieces};
 use crate::vector::path::{PathPoint, Subpath, signed_area};
 use crate::vector::scan::{self, FillRule};
@@ -107,75 +107,127 @@ pub fn line_points(pts: &[Vec2], smoothing: f32, spacing: f32) -> Vec<PathPoint>
 
 /// The outlines of where `picture`'s alpha reaches `threshold` (between pixel centres, so edges
 /// fall between pixels), each closed run with the inside on its right on the page.
+///
+/// Only the tiles holding pixels are looked at (and the pixel round them), past the canvas too as
+/// far as the picture holds pixels: the work and the memory follow what is painted, not the box
+/// round it (a stroke traced from one end of a wide area to the other is a thin band of tiles).
 pub fn trace(picture: &Raster, threshold: u8) -> Vec<Vec<Vec2>> {
-    // (past the canvas too, as far as the picture holds pixels)
-    let r = picture.content_bounds();
-    if r.is_empty() {
-        return Vec::new();
+    // where its pixels may lie: past the canvas as far as it reaches once it holds any there
+    let limit = if picture.has_beyond() { picture.reach() } else { picture.bounds() };
+    let t = TILE as i32;
+    let (cols, _) = picture.grid();
+    let cols = cols.max(1) as usize;
+    let mut held: Vec<(i32, i32)> = picture
+        .all_tiles()
+        .iter()
+        .enumerate()
+        .filter(|(_, tile)| tile.is_some())
+        .map(|(k, _)| ((k % cols) as i32, (k / cols) as i32))
+        .collect();
+    if let Some(b) = picture.beyond_tiles() {
+        held.extend(b.keys().copied());
     }
-    // the samples: pixel centres, with a clear pixel all round
-    let (x0, y0) = (r.x0 - 1, r.y0 - 1);
-    let (w, h) = (r.width() as usize + 2, r.height() as usize + 2);
-    let mut v = vec![0.0f32; w * h];
-    let pixels = picture.reader();
-    for j in 1..h.saturating_sub(1) {
-        for i in 1..w.saturating_sub(1) {
-            let (x, y) = (x0 + i as i32, y0 + j as i32);
-            if let Some(s) = v.get_mut(j * w + i) {
-                *s = f32::from(pixels.at(i64::from(x), i64::from(y))[3]);
-            }
-        }
-    }
+    held.retain(|&(tx, ty)| !tile_rect(tx, ty).intersect(limit).is_empty());
+    // a cell (four pixel centres, its top left at pixel (x, y)) has an edge only with a corner in
+    // a tile holding pixels: its top left lies in that tile or the one left of, above or above
+    // left of it. Each cell is taken in the tile of its top left.
+    let mut visit: Vec<(i32, i32)> =
+        held.iter().flat_map(|&(tx, ty)| [(tx, ty), (tx - 1, ty), (tx, ty - 1), (tx - 1, ty - 1)]).collect();
+    visit.sort_unstable();
+    visit.dedup();
     let th = f32::from(threshold);
-    let at = |i: usize, j: usize| v.get(j * w + i).copied().unwrap_or(0.0);
-    let inside = |i: usize, j: usize| at(i, j) >= th;
-    // an edge between samples: across (from (i, j) to (i+1, j)) or down (to (i, j+1))
-    type Edge = (bool, usize, usize);
+    // the alpha at pixel (x, y), none outside the picture's pixels
+    let pixels = picture.reader();
+    let inside_limit = |x: i32, y: i32| x >= limit.x0 && x < limit.x1 && y >= limit.y0 && y < limit.y1;
+    let at = |x: i32, y: i32| {
+        if inside_limit(x, y) { f32::from(pixels.at(i64::from(x), i64::from(y))[3]) } else { 0.0 }
+    };
+    // an edge between pixel centres: across (from (x, y) to (x+1, y)) or down (to (x, y+1))
+    type Edge = (bool, i32, i32);
     let point = |e: Edge| -> Vec2 {
-        let (across, i, j) = e;
-        let (a, b) = if across { (at(i, j), at(i + 1, j)) } else { (at(i, j), at(i, j + 1)) };
-        let t = if (b - a).abs() > 1e-6 { ((th - a) / (b - a)).clamp(0.0, 1.0) } else { 0.5 };
-        let (fx, fy) = if across { (i as f32 + t, j as f32) } else { (i as f32, j as f32 + t) };
-        Vec2::new(x0 as f32 + fx + 0.5, y0 as f32 + fy + 0.5)
+        let (across, x, y) = e;
+        let (a, b) = if across { (at(x, y), at(x + 1, y)) } else { (at(x, y), at(x, y + 1)) };
+        let f = if (b - a).abs() > 1e-6 { ((th - a) / (b - a)).clamp(0.0, 1.0) } else { 0.5 };
+        let (fx, fy) = if across { (x as f32 + f, y as f32) } else { (x as f32, y as f32 + f) };
+        Vec2::new(fx + 0.5, fy + 0.5)
     };
     let mut next: std::collections::HashMap<Edge, Edge> = std::collections::HashMap::new();
-    // the edges in the order found (top to bottom), each outline walked from the first of its
-    // found, so the same picture always traces the same
-    let mut found: Vec<Edge> = Vec::new();
-    for j in 0..h - 1 {
-        for i in 0..w - 1 {
-            // corners clockwise from the top left, and the edges after each
-            let c = [inside(i, j), inside(i + 1, j), inside(i + 1, j + 1), inside(i, j + 1)];
-            let e: [Edge; 4] = [(true, i, j), (false, i + 1, j), (true, i, j + 1), (false, i, j)];
-            let corner = |k: usize| c.get(k % 4).copied().unwrap_or(false);
-            let edge = |k: usize| e.get(k % 4).copied().unwrap_or((true, 0, 0));
-            // edges where the walk leaves the inside, and where it comes back in
-            let leaving: Vec<usize> = (0..4).filter(|&k| corner(k) && !corner(k + 1)).collect();
-            let entering: Vec<usize> = (0..4).filter(|&k| !corner(k) && corner(k + 1)).collect();
-            match (leaving.as_slice(), entering.as_slice()) {
-                ([a], [b]) => {
-                    next.insert(edge(*a), edge(*b));
-                    found.push(edge(*a));
+    // the edges where the walk leaves the inside, by their cell's row and column (and their
+    // order in it): each outline is walked from the first of its found in that order, so the same
+    // picture always traces the same
+    let mut found: Vec<(i32, i32, u8, Edge)> = Vec::new();
+    // a tile's pixels and those of the column right of it and the row under it
+    let n = TILE as usize + 1;
+    let mut block = vec![0.0f32; n * n];
+    for (tx, ty) in visit {
+        let (bx, by) = (tx * t, ty * t);
+        let tiles = [
+            picture.tile_at(tx, ty),
+            picture.tile_at(tx + 1, ty),
+            picture.tile_at(tx, ty + 1),
+            picture.tile_at(tx + 1, ty + 1),
+        ];
+        if tiles.iter().all(Option::is_none) {
+            continue;
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let (x, y) = (bx + i as i32, by + j as i32);
+                let which = usize::from(i == n - 1) + 2 * usize::from(j == n - 1);
+                let a = match tiles.get(which).and_then(Option::as_ref) {
+                    Some(tile) if inside_limit(x, y) => {
+                        let k = ((y.rem_euclid(t) * t + x.rem_euclid(t)) * 4 + 3) as usize;
+                        tile.px.get(k).map_or(0.0, |&v| f32::from(v))
+                    }
+                    _ => 0.0,
+                };
+                if let Some(s) = block.get_mut(j * n + i) {
+                    *s = a;
                 }
-                ([a0, a1], [b0, b1]) => {
-                    // a saddle: the middle decides whether the insides meet
-                    let mid = (at(i, j) + at(i + 1, j) + at(i + 1, j + 1) + at(i, j + 1)) / 4.0 >= th;
-                    // leaving edge k pairs with the entering edge after it (cutting off the
-                    // outside corner between) when the insides meet, else the one before
-                    let pair = |a: usize| {
-                        let want = if mid { (a + 1) % 4 } else { (a + 3) % 4 };
-                        if *b0 == want { *b0 } else { *b1 }
-                    };
-                    next.insert(edge(*a0), edge(pair(*a0)));
-                    next.insert(edge(*a1), edge(pair(*a1)));
-                    found.extend([edge(*a0), edge(*a1)]);
+            }
+        }
+        let sample = |i: usize, j: usize| block.get(j * n + i).copied().unwrap_or(0.0);
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                // corners clockwise from the top left, and the edges after each
+                let v = [sample(i, j), sample(i + 1, j), sample(i + 1, j + 1), sample(i, j + 1)];
+                let c = v.map(|s| s >= th);
+                if c.iter().all(|&k| !k) || c.iter().all(|&k| k) {
+                    continue;
                 }
-                _ => {}
+                let (x, y) = (bx + i as i32, by + j as i32);
+                let e: [Edge; 4] = [(true, x, y), (false, x + 1, y), (true, x, y + 1), (false, x, y)];
+                let corner = |k: usize| c.get(k % 4).copied().unwrap_or(false);
+                let edge = |k: usize| e.get(k % 4).copied().unwrap_or((true, 0, 0));
+                // edges where the walk leaves the inside, and where it comes back in
+                let leaving: Vec<usize> = (0..4).filter(|&k| corner(k) && !corner(k + 1)).collect();
+                let entering: Vec<usize> = (0..4).filter(|&k| !corner(k) && corner(k + 1)).collect();
+                match (leaving.as_slice(), entering.as_slice()) {
+                    ([a], [b]) => {
+                        next.insert(edge(*a), edge(*b));
+                        found.push((y, x, 0, edge(*a)));
+                    }
+                    ([a0, a1], [b0, b1]) => {
+                        // a saddle: the middle decides whether the insides meet
+                        let mid = v.iter().sum::<f32>() / 4.0 >= th;
+                        // leaving edge k pairs with the entering edge after it (cutting off the
+                        // outside corner between) when the insides meet, else the one before
+                        let pair = |a: usize| {
+                            let want = if mid { (a + 1) % 4 } else { (a + 3) % 4 };
+                            if *b0 == want { *b0 } else { *b1 }
+                        };
+                        next.insert(edge(*a0), edge(pair(*a0)));
+                        next.insert(edge(*a1), edge(pair(*a1)));
+                        found.extend([(y, x, 0, edge(*a0)), (y, x, 1, edge(*a1))]);
+                    }
+                    _ => {}
+                }
             }
         }
     }
+    found.sort_unstable_by_key(|&(y, x, k, _)| (y, x, k));
     let mut out = Vec::new();
-    for start in found {
+    for (_, _, _, start) in found {
         if !next.contains_key(&start) {
             continue;
         }
@@ -885,3 +937,7 @@ mod tests {
         assert!(each < 250.0, "{each:.2} ms a cut");
     }
 }
+
+#[cfg(test)]
+#[path = "tools_trace_tests.rs"]
+mod trace_tests;

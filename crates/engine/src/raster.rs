@@ -150,10 +150,17 @@ pub fn reach_of(width: u32, height: u32) -> IRect {
 /// within [`reach_of`]. What a stroke lays past the page is kept that far, so a line drawn on past
 /// the edge isn't cut there, while a giant brush lays no more than that past it.
 pub fn stroke_area(width: u32, height: u32) -> IRect {
+    quarter_round(width, height).intersect(reach_of(width, height))
+}
+
+/// A canvas of `width` × `height` grown by a quarter of its width left and right and a quarter of
+/// its height above and below, however large (see [`stroke_area`], which keeps it within the
+/// picture's reach).
+pub fn quarter_round(width: u32, height: u32) -> IRect {
     let side = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
     let (mx, my) = (side(width / 4), side(height / 4));
     let (x1, y1) = (side(width), side(height));
-    IRect::new(-mx, -my, x1.saturating_add(mx), y1.saturating_add(my)).intersect(reach_of(width, height))
+    IRect::new(-mx, -my, x1.saturating_add(mx), y1.saturating_add(my))
 }
 
 /// A tile's rectangle in pixels.
@@ -601,6 +608,9 @@ pub struct Raster {
     /// Whether pixels past the canvas's edge may lie in its own last tiles (those the edge cuts
     /// through): what a canvas-only reading leaves out there.
     past_edge: bool,
+    /// How far past the canvas its pixels may lie when that is farther than its size gives (see
+    /// [`Raster::reaching`]).
+    wider: Option<IRect>,
 }
 
 /// Whether two sets of tiles past the canvas hold the same pixels (a tile missing in one is clear).
@@ -660,6 +670,7 @@ impl Raster {
             tile_reach: Arc::new(OnceLock::new()),
             beyond: None,
             past_edge: false,
+            wider: None,
         }
     }
 
@@ -844,9 +855,18 @@ impl Raster {
     }
 
     /// How far past the canvas its pixels may lie: the canvas grown by as much on every side as
-    /// keeps the whole within [`MOST_CONTENT_PIXELS`] (a canvas that large keeps nothing past it).
+    /// keeps the whole within [`MOST_CONTENT_PIXELS`] (a canvas that large keeps nothing past it),
+    /// or as far as it was let reach (see [`Raster::reaching`]).
     pub fn reach(&self) -> IRect {
-        reach_of(self.width, self.height)
+        self.wider.unwrap_or_else(|| reach_of(self.width, self.height))
+    }
+
+    /// The same picture with its pixels let lie anywhere in `area` too, besides its reach (see
+    /// [`Raster::reach`]): the stamps a vector shape is traced from, which lies wherever it is
+    /// drawn and not only near the canvas.
+    pub fn reaching(mut self, area: IRect) -> Raster {
+        self.wider = Some(self.reach().union(area));
+        self
     }
 
     /// Where a stroke on it may paint: its canvas and a quarter of it past each edge, within its
