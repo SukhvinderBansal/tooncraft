@@ -217,8 +217,15 @@ impl Editor {
         true
     }
 
-    /// While Edit Shape edits: the handles on the points that place the shape, in screen units.
+    /// While Edit Shape edits: the handles on the points that place the shape, in interface units
+    /// (where the interfaces draw them: the screen's pixels over its density).
     pub fn edit_shape_handles(&self) -> Vec<Vec2> {
+        let density = self.viewport.density.max(1e-3);
+        self.edit_shape_points().into_iter().map(|p| p * (1.0 / density)).collect()
+    }
+
+    /// The handles' points in the screen's pixels (where presses come).
+    fn edit_shape_points(&self) -> Vec<Vec2> {
         let Some(k) = self.kept_shape().filter(|k| k.editing) else { return Vec::new() };
         let to_screen = self.view.to_screen();
         k.shape.controls.iter().map(|p| to_screen.apply(*p)).collect()
@@ -233,12 +240,13 @@ impl Editor {
             self.shape_edit = None;
             return false;
         };
-        let handles = self.edit_shape_handles();
+        let reach = SHAPE_HANDLE_REACH * self.reach_density();
+        let handles = self.edit_shape_points();
         let near = handles
             .iter()
             .enumerate()
             .map(|(i, h)| (i, h.distance(at)))
-            .filter(|(_, d)| *d <= SHAPE_HANDLE_REACH)
+            .filter(|(_, d)| *d <= reach)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i);
         let (Some(k), true) = (near, editing) else {
@@ -443,6 +451,46 @@ mod tests {
         send(&mut e, &mut touches, 3, Phase::Up, 120.0, 80.0, 3.1);
         assert_eq!(e.edit_shape_button(), None);
         assert!(inked(&e, 178, 20), "the shape stays as it was");
+    }
+
+    /// A tablet's screen of 2.125 pixels a unit, its canvas turned and zoomed: the handles are told
+    /// in interface units, where the interfaces draw them (on the line's ends, not that many times
+    /// further from the screen's corner, out in the empty screen); a press takes one within the
+    /// reach in units (22 of them: 46.75 pixels), and the line follows it.
+    #[test]
+    fn edit_shapes_handles_sit_on_the_shapes_points_in_interface_units_on_a_dense_screen() {
+        let density = 2.125;
+        let mut e = Editor::new(Project::new("t", 200, 100, 24));
+        e.set_viewport(Viewport { width: 2560.0, height: 1600.0, density, insets: [0.0; 4] });
+        e.set_brush_size_px(4.0);
+        e.gesture(Vec2::new(1280.0, 800.0), Vec2::new(-150.0, 90.0), 0.6, 0.27);
+        let mut touches = Touches::default();
+        let last = drag(&mut e, &mut touches, &wobbly(80), 0.0);
+        assert!(e.shape_assist_tick(e.shape_assist_due().unwrap()));
+        assert_eq!(e.shaped(), Some(ShapeKind::Line));
+        send(&mut e, &mut touches, 1, Phase::Up, 180.0, 20.0, last + 0.7);
+        assert!(e.tap_edit_shape());
+        let units = |e: &Editor, x: f32, y: f32| e.view().to_screen().apply(Vec2::new(x, y)) * (1.0 / density);
+        let handles = e.edit_shape_handles();
+        println!(
+            "handles {handles:?}, the line's ends at {:?} and {:?} units",
+            units(&e, 20.0, 20.0),
+            units(&e, 180.0, 20.0)
+        );
+        assert_eq!(handles.len(), 2);
+        assert!(handles[0].distance(units(&e, 20.0, 20.0)) < 0.5, "{handles:?}");
+        assert!(handles[1].distance(units(&e, 180.0, 20.0)) < 0.5, "{handles:?}");
+        // a press 40 pixels (under 19 units) beside the end's handle takes it, and the line's end
+        // follows the pen down
+        let off = e.view().screen_to_canvas(e.view().to_screen().apply(Vec2::new(180.0, 20.0)) + Vec2::new(40.0, 0.0));
+        let off = off.unwrap();
+        send(&mut e, &mut touches, 2, Phase::Down, off.x, off.y, 2.0);
+        send(&mut e, &mut touches, 2, Phase::Move, 180.0, 60.0, 2.05);
+        send(&mut e, &mut touches, 2, Phase::Move, 180.0, 90.0, 2.1);
+        send(&mut e, &mut touches, 2, Phase::Up, 180.0, 90.0, 2.15);
+        assert!(inked(&e, 179, 88) && inked(&e, 100, 55) && !inked(&e, 178, 20));
+        assert_eq!(e.edit_shape_button(), Some(true));
+        assert!(e.edit_shape_handles()[1].distance(units(&e, 180.0, 90.0)) < 0.5);
     }
 
     #[test]
