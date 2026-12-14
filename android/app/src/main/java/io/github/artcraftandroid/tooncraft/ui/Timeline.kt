@@ -98,6 +98,7 @@ import io.github.artcraftandroid.tooncraft.core.RulerTap
 import io.github.artcraftandroid.tooncraft.core.markerInfoAnchor
 import io.github.artcraftandroid.tooncraft.core.markerLooks
 import io.github.artcraftandroid.tooncraft.core.markerStrip
+import io.github.artcraftandroid.tooncraft.core.markerStripSizes
 import io.github.artcraftandroid.tooncraft.core.loopBand
 import io.github.artcraftandroid.tooncraft.core.rulerHeight
 import io.github.artcraftandroid.tooncraft.core.labelGap
@@ -544,7 +545,7 @@ fun Timeline(
             },
     ) {
         drawCells(s, tl, thumbs, measurer, scroll, vs, frameWidth, keys, gridView, rulerH, numbersTop)
-        drawMarkerStrip(markerViews, markerLooks, measurer)
+        withinGrid(markerStripSizes().viewShift * density) { drawMarkerStrip(markerViews, markerLooks, measurer) }
     }
 
     BottomBar(s, vm, w, bottomTop, tl, hierarchyOpen, curvesOpen, onAdd = { onSettings(Popover.ADD_ROW_MENU, 22f, bottomTop) }, onCurves = { x -> onSettings(Popover.EASING, x, bottomTop) }, onHierarchy = onHierarchy, onHierarchyButton = onHierarchyButton)
@@ -759,17 +760,19 @@ private fun RowCell(
     }
 }
 
-private fun DrawScope.drawCells(s: Session, tl: TimelineInfo, thumbs: Thumbs, measurer: TextMeasurer, scroll: Float, vs: Float, fw: Float, keys: List<KeyRowInfo>, grid: GridView?, ruler: Float, numbersTop: Float) {
+/**
+ * What the grid draws in its ruler kept to the grid itself (the canvas it draws on), as the desktop's
+ * painter keeps it: a frame scrolled past the grid's left edge, its tab and number, ticks and the
+ * loop's band, is cut at that edge as the cells are, never reaching over the layer column beside it;
+ * the markers' strip reaches [past] pixels before it (a marker's pin points at its first frame's left
+ * edge from there), no further.
+ */
+private fun DrawScope.withinGrid(past: Float = 0f, draw: DrawScope.() -> Unit) = clipRect(-past, 0f, size.width, size.height, block = draw)
+
+/** The ruler over the cells scrolled by [scroll], frames [fw] wide: its top [rulerH] pixels, the numbers' from [numbers] down. */
+private fun DrawScope.drawRuler(tl: TimelineInfo, measurer: TextMeasurer, scroll: Float, fw: Float, rulerH: Float, numbers: Float) {
     val t = Look.theme
-    val z = Look.sizes
     val u = density
-    val rulerH = ruler * u
-    val numbers = numbersTop * u
-    val rowH = z.timelineRow * u
-    // each row's top (the paper's after the last), its property rows pushing those below down
-    val tops = rowTops(tl, z.timelineRow, z.keyRow)
-    fun rowY(i: Int) = rulerH + tops.getOrElse(i) { 0f } * u
-    drawRect(rgb(t.background0), topLeft = Offset(0f, rulerH), size = Size(size.width, size.height - rulerH))
     fun x(frame: UInt) = frameX(frame, fw, scroll) * u
     // the ruler: ticks at the boundaries (every fourth brighter; one band where they run together),
     // the numbers the core says centred (whole seconds on narrow frames, cut to their room), the
@@ -822,6 +825,23 @@ private fun DrawScope.drawCells(s: Session, tl: TimelineInfo, thumbs: Thumbs, me
         drawRoundRect(rgb(t.accent1), topLeft = Offset(tab.x * u, numbers), size = Size(tab.width * u, rulerH - numbers + 2 * u), cornerRadius = CornerRadius(4 * u))
         drawText(current, topLeft = Offset(left(tl.frame, current.size.width), numbers + 15 * u - current.size.height / 2))
     }
+}
+
+private fun DrawScope.drawCells(s: Session, tl: TimelineInfo, thumbs: Thumbs, measurer: TextMeasurer, scroll: Float, vs: Float, fw: Float, keys: List<KeyRowInfo>, grid: GridView?, ruler: Float, numbersTop: Float) {
+    val t = Look.theme
+    val z = Look.sizes
+    val u = density
+    val rulerH = ruler * u
+    val numbers = numbersTop * u
+    val rowH = z.timelineRow * u
+    // each row's top (the paper's after the last), its property rows pushing those below down
+    val tops = rowTops(tl, z.timelineRow, z.keyRow)
+    fun rowY(i: Int) = rulerH + tops.getOrElse(i) { 0f } * u
+    drawRect(rgb(t.background0), topLeft = Offset(0f, rulerH), size = Size(size.width, size.height - rulerH))
+    fun x(frame: UInt) = frameX(frame, fw, scroll) * u
+    // the ruler kept to the grid: a frame scrolled past its left edge is cut there, as the cells
+    // are below it, never reaching over the layer column beside it
+    withinGrid { drawRuler(tl, measurer, scroll, fw, rulerH, numbers) }
     val hidden = grid?.hidden.orEmpty()
     // the rows scrolled up by vs: what spans the area (the column, its tint) spans it scrolled too
     val shift = vs * u
