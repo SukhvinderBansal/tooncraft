@@ -6,7 +6,8 @@ impl Editor {
     /// With a brush that auto-fills, the outline the stroke's pen drew (through its smoothed
     /// places, closed back to the start) is filled into the stroke as it ends, at the stroke's
     /// strength; not a wet one. On a vector or path layer a shape's stroke takes in what it goes
-    /// round (see [`super::vector::VectorStroke::fill_round`]).
+    /// round and the eraser's takes away all it goes round (see
+    /// [`super::vector::VectorStroke::fill_round`]).
     pub(super) fn auto_fill_stroke(&mut self) {
         if !self.brush().auto_fill {
             return;

@@ -124,3 +124,60 @@ fn a_vector_shape_brush_that_auto_fills_makes_the_loop_one_filled_shape() {
     assert_eq!(pixel(&e, 80, 50), [0; 4]);
     assert!(pixel(&e, 80, 20)[3] > 247);
 }
+
+/// The eraser holding a brush that auto-fills (the stock Lasso Fill or Vector Lasso Fill) on a
+/// vector layer: all the loop goes round is erased (a tester's "vector lasso eraser doesn't work":
+/// only the thin band under the pen was cut, so a loop round a drawing changed nothing), lines
+/// running out of it cut at its edge, as on a pixel layer, one undo step.
+#[test]
+fn the_eraser_with_an_auto_filling_brush_erases_all_its_loop_goes_round_on_a_vector_layer() {
+    fn drawn(auto_fill: bool) -> Editor {
+        let mut p = Project::new("t", 200, 100, 24);
+        let v = p.new_vector_layer("Vector");
+        p.scenes[0].layers[0].drawings[0].layers = vec![v];
+        let mut e = Editor::new(p);
+        e.set_viewport(Viewport { width: 300.0, height: 200.0, density: 1.0, insets: [0.0; 4] });
+        e.view = tooncraft_engine::view::View::from_affine(Affine::IDENTITY);
+        e.tap_tool(Tool::Brush);
+        with_brush(&mut e, |b| {
+            b.mode = BrushMode::VectorStroke;
+            b.smoothing = 0.0;
+        });
+        e.set_brush_size_px(4.0);
+        e.set_colour(Rgba::from_rgb_hex(0xFF0000));
+        // a line wholly inside the loop to come, and one across it
+        for (from, to) in [((60.0, 35.0), (100.0, 35.0)), ((10.0, 50.0), (190.0, 50.0))] {
+            assert!(e.stroke_begin(Vec2::new(from.0, from.1), 1.0));
+            for i in 1..=40 {
+                let t = i as f32 / 40.0;
+                e.stroke_to(Vec2::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t), 1.0);
+            }
+            e.stroke_end();
+        }
+        assert!(pixel(&e, 80, 35)[3] > 200 && pixel(&e, 80, 50)[3] > 200, "both lines drawn");
+        e.tap_tool(Tool::Eraser);
+        with_brush(&mut e, |b| {
+            b.mode = BrushMode::Pixel;
+            b.auto_fill = auto_fill;
+            b.smoothing = 0.0;
+        });
+        let size = e.brush().slider_for_px(4.0);
+        e.set_brush_size(size);
+        e
+    }
+    let mut e = drawn(true);
+    let steps = e.history.len();
+    loop_round(&mut e);
+    // the line inside gone, the one across cut at the loop: its ends outside kept
+    assert_eq!(pixel(&e, 80, 35)[3], 0, "the line inside the loop");
+    assert_eq!(pixel(&e, 80, 50)[3], 0, "the crossing line's middle");
+    assert!(pixel(&e, 20, 50)[3] > 200 && pixel(&e, 160, 50)[3] > 200, "the crossing line's ends");
+    assert_eq!(e.history.len(), steps + 1);
+    assert!(e.undo());
+    assert!(pixel(&e, 80, 35)[3] > 200 && pixel(&e, 80, 50)[3] > 200, "undone: both back");
+    // without Auto Fill the eraser cuts only under the pen: the line inside and the crossing
+    // line's middle stay
+    let mut e = drawn(false);
+    loop_round(&mut e);
+    assert!(pixel(&e, 80, 35)[3] > 200 && pixel(&e, 80, 50)[3] > 200);
+}

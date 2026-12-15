@@ -151,12 +151,13 @@ impl VectorStroke {
         Some(IRect::new(r.x0.div_euclid(t) * t, r.y0.div_euclid(t) * t, up(r.x1), up(r.y1)))
     }
 
-    /// Auto Fill on a shape's stroke: the outline the pen drew (`path`, the layer's pixels, closed
-    /// back to its start) filled into the stamped stroke, so that the shape traced from it is the
-    /// stroke and all it goes round, in the stroke's colour (a line fills its own, see
-    /// [`VectorStroke::line`]; a cut takes nothing more).
+    /// Auto Fill on a shape's or a cut's stroke: the outline the pen drew (`path`, the layer's
+    /// pixels, closed back to its start) filled into the stamped stroke, so that the shape traced
+    /// from it is the stroke and all it goes round, in the stroke's colour, and a cut (the eraser
+    /// holding a lasso fill) takes all it goes round, as the pixel eraser does (a line fills its
+    /// own, see [`VectorStroke::line`]).
     pub fn fill_round(&mut self, path: &[Vec2]) {
-        if self.kind != VectorKind::Shape {
+        if self.kind == VectorKind::Line {
             return;
         }
         let Some(s) = self.stamper.as_mut() else { return };
