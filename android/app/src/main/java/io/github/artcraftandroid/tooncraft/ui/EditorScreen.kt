@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +51,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -273,10 +275,32 @@ fun EditorScreen(vm: CanvasViewModel) {
     // a press outside a field whose typing is kept (an effect's or the Transform card's) ends it
     val typing = LocalTypingWatch.current
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    // the editor moves up while a field it holds is typed into and the keyboard would cover it (a
+    // row's name: GitHub #94), the field's bottom kept just above the keyboard; back down as typing
+    // ends (the core's rule and time)
+    val units = LocalDensity.current
+    val keyboardTop = androidx.compose.ui.platform.LocalView.current.rootView.height - keyboardComing(units)
+    val fieldBottom = typing?.fieldBottom
+    val editorTop = typing?.watched?.takeIf { it.isAttached }?.positionInWindow()?.y
+    val wantedLift = if (fieldBottom != null && editorTop != null) {
+        io.github.artcraftandroid.tooncraft.core.keyboardLift(fieldBottom / units.density, (keyboardTop - editorTop) / units.density)
+    } else {
+        0f
+    }
+    val lift by androidx.compose.animation.core.animateFloatAsState(
+        wantedLift,
+        tween((io.github.artcraftandroid.tooncraft.core.keyboardLiftSeconds() * 1000f).toInt()),
+        label = "keyboard lift",
+    )
     BoxWithConstraints(
         Modifier.fillMaxSize().background(rgb(t.background0))
             .dragAndDropTarget(shouldStartDragAndDrop = { true }, target = drops)
             .then(if (typing != null) Modifier.endsTypingOnPressOutside(typing, focusManager) else Modifier)
+            .offset {
+                val px = kotlin.math.round(lift * density)
+                typing?.applied = px
+                androidx.compose.ui.unit.IntOffset(0, -px.toInt())
+            }
     ) {
         val w = maxWidth.value
         val h = maxHeight.value
@@ -1273,6 +1297,15 @@ private fun Crumb(s: Session, vm: CanvasViewModel, path: SymbolPath) {
         )
     }
 }
+
+/**
+ * The keyboard's height (pixels) as it will be once it has come up or gone (the inset its animation
+ * ends at, as the system tells the keyboard's end frame), so the editor moves with it in one go.
+ */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun keyboardComing(units: androidx.compose.ui.unit.Density): Int =
+    androidx.compose.foundation.layout.WindowInsets.imeAnimationTarget.getBottom(units)
 
 /** A notice over the top of the canvas: whole for the core's hold time, then fading over its own
  *  time on the system's ease in and out; [count] tells one notice from the next of the same words. */

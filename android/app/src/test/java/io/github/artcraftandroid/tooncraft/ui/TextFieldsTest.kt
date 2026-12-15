@@ -9,6 +9,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -137,6 +138,35 @@ class TextFieldsTest {
         assertFalse(watch.pressEnds(Offset(450f, 310f)))
         watch.letGo(number)
         assertFalse(watch.pressEnds(Offset(150f, 150f)))
+    }
+
+    /**
+     * GitHub #94: a row's name typed under the keyboard. The field holding the keyboard tells the editor its bottom (as
+     * laid out before the editor moved up), so the editor can move up to keep it above the keyboard; none once typing
+     * ends, so the editor comes back down.
+     */
+    @Test
+    fun theFieldHoldingTheKeyboardTellsTheEditorItsBottomUntilItsTypingEnds() {
+        val watch = TypingWatch()
+        val field = KeptTyping(watch)
+        field.bottom = 1100f
+        field.area = Rect(0f, 1070f, 200f, 1100f)
+        // laid out, not typed into: nothing to keep in sight
+        assertNull(watch.fieldBottom)
+        assertFalse(field.focus(true))
+        assertEquals(1100f, watch.fieldBottom)
+        // laid out again while typing (its panel scrolled): the editor follows it
+        field.bottom = 1040f
+        field.area = Rect(0f, 1010f, 200f, 1040f)
+        assertEquals(1040f, watch.fieldBottom)
+        // typing ends: the editor comes back down
+        assertTrue(field.focus(false))
+        assertNull(watch.fieldBottom)
+        // a field outside the editor tells no bottom
+        val outside = KeptTyping(watch)
+        outside.area = Rect(0f, 0f, 10f, 10f)
+        outside.focus(true)
+        assertNull(watch.fieldBottom)
     }
 
     @Test

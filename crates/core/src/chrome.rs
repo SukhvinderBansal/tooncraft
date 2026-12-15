@@ -1025,6 +1025,27 @@ pub fn popover_over_fit(x: f32, y: f32, width: f32, height: f32, gap: f32, scree
     FitPlace { left, top: y - h - gap, scale }
 }
 
+/// The room kept between a field being typed into and the keyboard's top when the interface moves
+/// up for it, and how long the move takes (up as the keyboard comes, down as it goes).
+pub const KEYBOARD_GAP: f32 = 6.0;
+pub const KEYBOARD_LIFT_SECONDS: f32 = 0.25;
+
+/// How far the interface moves up so that the field being typed into, its bottom `field_bottom`
+/// down it, shows above the keyboard, whose top is `keyboard_top` down it (both in its units, as
+/// laid out before any move): its bottom [`KEYBOARD_GAP`] above the keyboard's top; none where it
+/// shows so already (or no keyboard covers it).
+#[uniffi::export]
+pub fn keyboard_lift(field_bottom: f32, keyboard_top: f32) -> f32 {
+    let lift = field_bottom + KEYBOARD_GAP - keyboard_top;
+    if lift.is_finite() { lift.max(0.0) } else { 0.0 }
+}
+
+/// [`KEYBOARD_LIFT_SECONDS`], for the interfaces.
+#[uniffi::export]
+pub fn keyboard_lift_seconds() -> f32 {
+    KEYBOARD_LIFT_SECONDS
+}
+
 /// A popover placed by [`popover_above`] and the scale it is drawn at (1 whole; less where the
 /// screen less its [`POPOVER_MARGIN`]s is narrower or shorter than it): the card's place is the
 /// shrunk card's.
@@ -2201,6 +2222,24 @@ mod tests {
             let p = popover_over_fit(500.0, y, 718.0, 321.0, 14.0, w);
             assert!(p.scale > 0.0 && p.scale <= 1.0, "{y} {w}: {p:?}");
         }
+    }
+
+    /// GitHub #94 (a layer renamed on a phone held upright: the name typed hidden under the
+    /// keyboard): the interface moves up until the field's bottom is 6 above the keyboard; not at
+    /// all for a field the keyboard leaves in sight; never down.
+    #[test]
+    fn the_interface_moves_up_to_keep_the_field_typed_into_above_the_keyboard() {
+        // the timeline's row near the bottom of a phone 1180 tall, the keyboard's top at 700
+        assert_eq!(keyboard_lift(1100.0, 700.0), 406.0);
+        // a field above the keyboard less the gap: none; just inside the gap: that much
+        assert_eq!(keyboard_lift(600.0, 700.0), 0.0);
+        assert_eq!(keyboard_lift(694.0, 700.0), 0.0);
+        assert_eq!(keyboard_lift(697.0, 700.0), 3.0);
+        // no keyboard (its top at the bottom, or past it), bad numbers: none
+        assert_eq!(keyboard_lift(1100.0, 1180.0), 0.0);
+        assert_eq!(keyboard_lift(f32::NAN, 700.0), 0.0);
+        assert_eq!(keyboard_lift(1100.0, f32::NEG_INFINITY), 0.0);
+        assert!((keyboard_lift_seconds() - 0.25).abs() < 1e-6);
     }
 
     /// The popovers placed above a button (the onion skin's 455 × 473, the loop's, the transform

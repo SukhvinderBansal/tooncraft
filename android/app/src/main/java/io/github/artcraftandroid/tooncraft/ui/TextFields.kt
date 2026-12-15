@@ -125,10 +125,21 @@ class TypingWatch {
     /** Where the presses watched are laid out (the editor), to put them in the window. */
     var watched: LayoutCoordinates? = null
 
-    /** Field [key] holds the keyboard, laid out over [area] (window pixels). */
-    fun holds(key: Any, area: Rect) {
+    /** How far up (pixels) the editor is moved now to keep the field holding the keyboard above it. */
+    var applied = 0f
+
+    /**
+     * The bottom of the field holding the keyboard, in pixels down the editor as laid out before it moved up for the
+     * keyboard (none: no field holds it, or one outside the editor).
+     */
+    var fieldBottom by mutableStateOf<Float?>(null)
+        private set
+
+    /** Field [key] holds the keyboard, laid out over [area] (window pixels), its bottom [bottom] down the editor. */
+    fun holds(key: Any, area: Rect, bottom: Float? = null) {
         holder = key
         this.area = area
+        fieldBottom = bottom
     }
 
     /** Field [key] let the keyboard go (a field that took it since keeps it). */
@@ -136,6 +147,13 @@ class TypingWatch {
         if (holder !== key) return
         holder = null
         area = null
+        fieldBottom = null
+    }
+
+    /** The bottom of a field laid out at [coords], in whole pixels down the editor as laid out before it moved up; none outside it. */
+    fun bottomOf(coords: LayoutCoordinates): Float? {
+        val editor = watched?.takeIf { it.isAttached && coords.isAttached } ?: return null
+        return runCatching { kotlin.math.round(editor.localBoundingBoxOf(coords, false).bottom + applied) }.getOrNull()
     }
 
     /** Whether a press at [at] (window pixels) ends the typing: it lands outside the field holding the keyboard. */
@@ -153,18 +171,27 @@ val LocalTypingWatch = staticCompositionLocalOf<TypingWatch?> { null }
 class KeptTyping(private val watch: TypingWatch?) {
     private var had = false
 
+    /** The field's bottom down the editor as laid out before the editor moved up for the keyboard (set before [area]). */
+    var bottom: Float? = null
+
     /** Where the field is in the window (it moves as its panel scrolls). */
     var area: Rect? = null
         set(v) {
             field = v
-            if (had && v != null) watch?.holds(this, v)
+            if (had && v != null) watch?.holds(this, v, bottom)
         }
+
+    /** The field laid out at [coords]: its bottom down the editor, then where it is in the window. */
+    fun placed(coords: LayoutCoordinates) {
+        bottom = watch?.bottomOf(coords)
+        area = coords.boundsInWindow()
+    }
 
     /** The field's focus is now [isFocused]: whether its typing has just ended (keep what was typed). */
     fun focus(isFocused: Boolean): Boolean {
         if (isFocused) {
             had = true
-            area?.let { watch?.holds(this, it) }
+            area?.let { watch?.holds(this, it, bottom) }
             return false
         }
         if (!had) return false
@@ -270,7 +297,10 @@ fun TypedValue(text: String, style: TextStyle, onTyped: (String) -> Unit, modifi
         BasicTextField(
             value = field,
             onValueChange = { field = it },
-            modifier = Modifier.fillMaxWidth().onGloballyPositioned { kept.area = it.boundsInWindow() }.focusRequester(focus).onFocusChanged {
+            modifier = Modifier.fillMaxWidth().onGloballyPositioned {
+                kept.bottom = watch?.bottomOf(it)
+                kept.area = it.boundsInWindow()
+            }.focusRequester(focus).onFocusChanged {
                 if (kept.focus(it.isFocused)) {
                     typing = false
                     onTyped(field.text)
@@ -331,7 +361,7 @@ fun EndCaretField(
     DisposableEffect(kept) { onDispose { kept.gone() } }
     val latestEnd by rememberUpdatedState(onEnd)
     val focusManager = LocalFocusManager.current
-    val placed = if (keeps) Modifier.onGloballyPositioned { kept.area = it.boundsInWindow() } else Modifier
+    val placed = if (keeps) Modifier.onGloballyPositioned { kept.placed(it) } else Modifier
     BasicTextField(
         value = shown,
         onValueChange = { next ->
