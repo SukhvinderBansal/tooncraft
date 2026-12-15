@@ -60,7 +60,7 @@ private data class HeldRow(val id: ULong, val list: Int, val pointer: Offset, va
  * where it would land; where they show, where it lands and what that does are the core's.
  */
 @Composable
-fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: Float, anchorY: Float, onClose: () -> Unit) {
+fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, screenH: Float, anchorX: Float, anchorY: Float, onClose: () -> Unit) {
     val z = remember { hierarchySizes() }
     val lists = remember(vm.version) { s.hierarchyLists() }
     val latest by rememberUpdatedState(listOf(lists.all, lists.tree))
@@ -90,7 +90,7 @@ fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: F
         tween((z.liftSeconds * 1000f).toInt(), easing = FastOutSlowInEasing),
         label = "lift",
     )
-    CardAbove(screenW, anchorX, anchorY, z.width, z.height, onClose) { left, top ->
+    CardAbove(screenW, anchorX, anchorY, z.width, z.height, onClose, screenH) { left, top ->
         Canvas(
             Modifier.offset(left.dp, top.dp).size(z.width.dp, z.height.dp).pointerInput(Unit) {
                 awaitEachGesture {

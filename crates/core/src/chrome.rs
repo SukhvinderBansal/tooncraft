@@ -1000,17 +1000,48 @@ pub struct FitPlace {
     pub scale: f32,
 }
 
+/// How far a card `width` × `height` is shrunk to fit `room_w` × `room_h`: 1 where it fits whole,
+/// else the most that fits both ways (never 0, never more than 1, 1 for a card of no size).
+fn fit_scale(width: f32, height: f32, room_w: f32, room_h: f32) -> f32 {
+    let way = |size: f32, room: f32| {
+        let room = if room.is_finite() { room.max(1.0) } else { f32::INFINITY };
+        if size.is_finite() && size > room { room / size } else { 1.0 }
+    };
+    way(width, room_w).min(way(height, room_h))
+}
+
 /// A popover `width` × `height` over the point (`x`, `y`), `gap` above it, on a screen
 /// `screen_width` wide: its middle over the point, kept [`POPOVER_MARGIN`] from the screen's sides;
-/// drawn whole where it fits between them, else shrunk to fit (a phone held upright is narrower
-/// than the widest popovers, whose right part was off the screen).
+/// drawn whole where it fits between them and between the screen's top margin and the gap, else
+/// shrunk to fit (a phone held upright is narrower than the widest popovers, whose right part was
+/// off the screen; a phone on its side may have less room above the bottom bar than they are tall).
 #[uniffi::export]
 pub fn popover_over_fit(x: f32, y: f32, width: f32, height: f32, gap: f32, screen_width: f32) -> FitPlace {
-    let room = (screen_width - 2.0 * POPOVER_MARGIN).max(1.0);
-    let scale = if width > room && width > 0.0 { room / width } else { 1.0 };
+    let room = screen_width - 2.0 * POPOVER_MARGIN;
+    let above = y - gap - POPOVER_MARGIN;
+    let scale = fit_scale(width, height, room, above);
     let (w, h) = (width * scale, height * scale);
     let left = (x - w / 2.0).clamp(POPOVER_MARGIN, (screen_width - POPOVER_MARGIN - w).max(POPOVER_MARGIN));
     FitPlace { left, top: y - h - gap, scale }
+}
+
+/// A popover placed by [`popover_above`] and the scale it is drawn at (1 whole; less where the
+/// screen less its [`POPOVER_MARGIN`]s is narrower or shorter than it): the card's place is the
+/// shrunk card's.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct FitPopover {
+    pub place: PopoverPlace,
+    pub scale: f32,
+}
+
+/// [`popover_above`] for a popover that may be larger than the screen (a phone's, held either way):
+/// one that fits between the screen's margins is placed whole as there; a larger one is shrunk to
+/// fit them (both ways, in its proportions) and placed at that size, so none of it is off the screen.
+#[uniffi::export]
+pub fn popover_above_fit(x: f32, y: f32, width: f32, height: f32, screen_width: f32, screen_height: f32) -> FitPopover {
+    let room = |side: f32| side - 2.0 * POPOVER_MARGIN;
+    let scale = fit_scale(width, height, room(screen_width), room(screen_height));
+    FitPopover { place: popover_above(x, y, width * scale, height * scale, screen_width, screen_height), scale }
 }
 
 /// The editor's menu (the top bar's burger; on a wide screen the bar's Actions): its card's width,
@@ -2146,6 +2177,60 @@ mod tests {
         // nothing breaks on a screen with no room
         let p = popover_over_fit(0.0, 0.0, 718.0, 321.0, 14.0, 0.0);
         assert!(p.scale > 0.0 && p.scale.is_finite() && p.left.is_finite(), "{p:?}");
+    }
+
+    /// A phone on its side (GitHub #93: the easing curve's popover too big for a phone): with less
+    /// room above its button than it is tall, the easing popover is drawn smaller to fit between the
+    /// screen's top margin and the gap over the button, its proportions kept; a tablet's is whole.
+    #[test]
+    fn a_popover_taller_than_the_room_above_its_point_is_drawn_smaller_to_fit() {
+        // a phone at a larger interface size: the curves button's top 300 down a screen 1100 wide
+        let p = popover_over_fit(500.0, 300.0, 718.0, 321.0, 14.0, 1100.0);
+        let room = 300.0 - 14.0 - POPOVER_MARGIN;
+        assert!((p.scale - room / 321.0).abs() < 1e-5, "{p:?}");
+        assert!((p.top - POPOVER_MARGIN).abs() < 1e-3, "its top on the margin: {p:?}");
+        assert!((p.top + 321.0 * p.scale - (300.0 - 14.0)).abs() < 1e-3, "its bottom the gap over the button");
+        // narrower and shorter both: the tighter of the two
+        let p = popover_over_fit(250.0, 300.0, 718.0, 321.0, 14.0, 500.0);
+        assert!((p.scale - (480.0_f32 / 718.0).min(room / 321.0)).abs() < 1e-5, "{p:?}");
+        assert!(p.top >= POPOVER_MARGIN - 1e-3 && p.left >= POPOVER_MARGIN - 1e-3, "{p:?}");
+        // room enough above: whole, as before
+        assert_eq!(popover_over_fit(500.0, 700.0, 718.0, 321.0, 14.0, 1100.0).scale, 1.0);
+        // bad numbers keep a usable place
+        for (y, w) in [(f32::NAN, 1100.0), (0.0, 1100.0), (300.0, f32::INFINITY), (-50.0, -5.0)] {
+            let p = popover_over_fit(500.0, y, 718.0, 321.0, 14.0, w);
+            assert!(p.scale > 0.0 && p.scale <= 1.0, "{y} {w}: {p:?}");
+        }
+    }
+
+    /// The popovers placed above a button (the onion skin's 455 × 473, the loop's, the transform
+    /// hierarchy's) on a screen too short or too narrow for them: shrunk to fit within its margins,
+    /// so none of the card is off the screen; one that fits is placed whole as before.
+    #[test]
+    fn a_popover_above_a_button_larger_than_the_screen_is_shrunk_to_fit_on_it() {
+        let m = POPOVER_MARGIN;
+        let inside = |p: &FitPopover, sw: f32, sh: f32| {
+            let c = p.place.card;
+            c.x >= m - 1e-3 && c.y >= m - 1e-3 && c.right() <= sw - m + 1e-3 && c.bottom() <= sh - m + 1e-3
+        };
+        // a phone on its side, 433 tall: the onion popover (473) didn't fit even moved onto its button
+        let p = popover_above_fit(700.0, 260.0, 455.0, 473.0, 1155.0, 433.0);
+        assert!((p.scale - 413.0 / 473.0).abs() < 1e-5, "{p:?}");
+        assert!(inside(&p, 1155.0, 433.0), "{p:?}");
+        assert!((p.place.card.width - 455.0 * p.scale).abs() < 1e-3 && (p.place.card.height - 413.0).abs() < 1e-3);
+        // held upright and narrow: by its width
+        let p = popover_above_fit(200.0, 900.0, 455.0, 473.0, 400.0, 1100.0);
+        assert!((p.scale - 380.0 / 455.0).abs() < 1e-5, "{p:?}");
+        assert!(inside(&p, 400.0, 1100.0), "{p:?}");
+        // a tablet: whole, the same place as popover_above's
+        let p = popover_above_fit(700.0, 900.0, 455.0, 473.0, 1194.0, 834.0);
+        assert_eq!(p.scale, 1.0);
+        assert_eq!(p.place, popover_above(700.0, 900.0, 455.0, 473.0, 1194.0, 834.0));
+        // a screen of unknown height (none passed): by the width alone
+        assert_eq!(popover_above_fit(700.0, 900.0, 455.0, 473.0, 1194.0, f32::INFINITY).scale, 1.0);
+        // nothing breaks on a screen with no room
+        let p = popover_above_fit(0.0, 0.0, 455.0, 473.0, 0.0, 0.0);
+        assert!(p.scale > 0.0 && p.scale.is_finite() && p.place.card.x.is_finite(), "{p:?}");
     }
     #[test]
     fn a_list_let_go_while_moving_glides_on_and_slows_to_a_stop_as_a_scroll_view_does() {

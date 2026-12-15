@@ -594,8 +594,8 @@ fun EditorScreen(vm: CanvasViewModel) {
             }) { popover = null }
             Popover.FPS -> FpsPopover(s, vm, w, h, tl) { popover = null }
             Popover.EASING -> EasingPopover(s, vm, w, anchor.x, anchor.y) { popover = null }
-            Popover.ONION -> OnionPopover(s, vm, w, anchor.x, anchor.y) { popover = null }
-            Popover.LOOP -> LoopPopover(s, vm, w, anchor.x, anchor.y) { popover = null }
+            Popover.ONION -> OnionPopover(s, vm, w, h, anchor.x, anchor.y) { popover = null }
+            Popover.LOOP -> LoopPopover(s, vm, w, h, anchor.x, anchor.y) { popover = null }
             Popover.COLOUR -> {}
             Popover.ADD_ROW_MENU -> {
                 val groups = s.rowAddMenu().map { g -> g.map { it to rowAddLabel(it) } }
@@ -673,7 +673,7 @@ fun EditorScreen(vm: CanvasViewModel) {
                 }
             }
             Popover.SCENES -> ScenesPopover(s, vm, w, h) { popover = null }
-            Popover.HIERARCHY -> HierarchyPopover(s, vm, w, hierarchyButton.x, hierarchyButton.y) { popover = null }
+            Popover.HIERARCHY -> HierarchyPopover(s, vm, w, h, hierarchyButton.x, hierarchyButton.y) { popover = null }
             Popover.CELL_MENU -> {
                 // a transform row's cell menu: its one item opens the popover
                 val words = remember(vm.version, menuRow) { s.rowCellMenu(menuRow.toUInt()) }

@@ -63,6 +63,7 @@ import io.github.artcraftandroid.tooncraft.core.easingPreviewAt
 import io.github.artcraftandroid.tooncraft.core.easingModes
 import io.github.artcraftandroid.tooncraft.core.easingPresets
 import io.github.artcraftandroid.tooncraft.core.popoverAbove
+import io.github.artcraftandroid.tooncraft.core.popoverAboveFit
 import io.github.artcraftandroid.tooncraft.core.popoverOverFit
 import io.github.artcraftandroid.tooncraft.core.sideMenuCard
 import io.github.artcraftandroid.tooncraft.core.timelineMenu
@@ -136,8 +137,9 @@ private fun Track(t: Float, vertical: Boolean, mirrored: Boolean, modifier: Modi
 /**
  * A popover card of [w] by [h] 14 above [anchorX], [anchorY] (a button's top middle), arrow down,
  * kept on a screen [screenW] by [screenH] (moved down onto the button, without its arrow, when
- * there's no room above: the core's placing); a press beside it calls [onClose] (none: the press
- * goes on to what is under it).
+ * there's no room above: the core's placing; drawn smaller, all on it with it, where the screen less
+ * its margins is narrower or shorter than the card: a phone's); a press beside it calls [onClose]
+ * (none: the press goes on to what is under it).
  */
 @Composable
 fun CardAbove(
@@ -150,7 +152,19 @@ fun CardAbove(
     screenH: Float = Float.POSITIVE_INFINITY,
     content: @Composable (left: Float, top: Float) -> Unit,
 ) {
-    CardPlaced(popoverAbove(anchorX, anchorY, w, h, screenW, screenH), onClose, content)
+    val fit = popoverAboveFit(anchorX, anchorY, w, h, screenW, screenH)
+    val k = fit.scale
+    if (k >= 1f) {
+        CardPlaced(fit.place, onClose, content)
+        return
+    }
+    // the card and its arrow where the core put the smaller card; what's on it laid out at its own
+    // size and drawn (and pressed) at the card's
+    CardPlaced(fit.place, onClose) { left, top ->
+        Box(Modifier.fillMaxSize().graphicsLayer { scaleX = k; scaleY = k; transformOrigin = TransformOrigin(0f, 0f) }) {
+            content(left / k, top / k)
+        }
+    }
 }
 
 /**
@@ -196,16 +210,16 @@ fun CardPlaced(place: PopoverPlace, onClose: (() -> Unit)?, content: @Composable
     content(left, top)
 }
 
-/** The onion skin popover, 455 by 473, above the onion button. */
+/** The onion skin popover, 455 by 473, above the onion button (smaller on a screen [screenW] by [screenH] too small for it). */
 @Composable
-fun OnionPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: Float, anchorY: Float, onClose: () -> Unit) {
+fun OnionPopover(s: Session, vm: CanvasViewModel, screenW: Float, screenH: Float, anchorX: Float, anchorY: Float, onClose: () -> Unit) {
     val t = Look.theme
     val o = remember(vm.version) { s.onionSettings() }
     fun set(next: OnionSettings) {
         s.setOnionSettings(next)
         vm.changed()
     }
-    CardAbove(screenW, anchorX, anchorY, 455f, 473f, onClose) { l, top ->
+    CardAbove(screenW, anchorX, anchorY, 455f, 473f, onClose, screenH) { l, top ->
         val mid = 455f / 2f
         val grey = rgb(t.foreground).copy(alpha = 0.7f)
         At(l + 14f, top + 14f, 300f, 25f) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) { Label("Onion Skin", 20f, rgb(t.foreground), semibold = true) } }
@@ -539,14 +553,14 @@ private fun SceneRow(name: String, open: Boolean, renaming: Boolean, text: Strin
 /** The loop popover, 300 by 160, above the loop button: its Start and End fields typed into (a tap
  *  starts typing, Done or leaving the field keeps it), Normal or Boomerang. */
 @Composable
-fun LoopPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: Float, anchorY: Float, onClose: () -> Unit) {
+fun LoopPopover(s: Session, vm: CanvasViewModel, screenW: Float, screenH: Float, anchorX: Float, anchorY: Float, onClose: () -> Unit) {
     val t = Look.theme
     val l = remember(vm.version) { s.loopSettings() }
     fun set(next: LoopSettings) {
         s.setLoopSettings(next)
         vm.changed()
     }
-    CardAbove(screenW, anchorX, anchorY, 300f, 160f, onClose) { left, top ->
+    CardAbove(screenW, anchorX, anchorY, 300f, 160f, onClose, screenH) { left, top ->
         val mid = 150f
         At(left + 16f, top + 16f, 250f, 22f) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) { Label("Loop", 20f, rgb(t.foreground), semibold = true) } }
         for (k in 0..1) {
