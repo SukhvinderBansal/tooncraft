@@ -65,6 +65,76 @@ internal fun interleavedFromFirst(u: ByteBuffer, v: ByteBuffer): Boolean {
 /** How an encoder's input picture lays out its colour: three planes, the differences interleaved Cb first, or another way (filled a byte at a time). */
 internal enum class ChromaLayout { PLANAR, INTERLEAVED, OTHER }
 
+/**
+ * Whether an encoder's input picture holds a whole [width] × [height] frame: each plane's buffer (its [limits], with
+ * its [rowStrides] and [pixelStrides]; luma, then the two colour planes at half size each way) reaches its last pixel.
+ * Some encoders give a picture whose planes hold nothing (a frame copied in is lost: the movie shows a green frame).
+ */
+internal fun pictureHolds(limits: IntArray, rowStrides: IntArray, pixelStrides: IntArray, width: Int, height: Int): Boolean {
+    if (limits.size < 3 || rowStrides.size < 3 || pixelStrides.size < 3 || width <= 0 || height <= 0) return false
+    for (p in 0 until 3) {
+        // (the colour planes' size as the system's pictures count it: half, rounded down)
+        val (w, h) = if (p == 0) width to height else maxOf(width / 2, 1) to maxOf(height / 2, 1)
+        if (rowStrides[p] <= 0 || pixelStrides[p] <= 0) return false
+        val last = (h - 1).toLong() * rowStrides[p] + (w - 1).toLong() * pixelStrides[p]
+        if (last >= limits[p]) return false
+    }
+    return true
+}
+
+/**
+ * An encoder's input buffer as its input format lays a frame out: luma rows [stride] apart, [sliceHeight] rows to the
+ * colour, then the colour differences interleaved Cb first ([semiPlanar], NV12) or as two planes of half the stride
+ * (I420).
+ */
+internal data class BufferLayout(val stride: Int, val sliceHeight: Int, val semiPlanar: Boolean)
+
+/** The colour formats an encoder's input buffer may name, as MediaCodecInfo numbers them. */
+private const val COLOR_PLANAR = 19
+private const val COLOR_PACKED_PLANAR = 20
+
+/**
+ * The layout of an encoder's input buffer for a [width] × [height] frame from what its input format says: its colour
+ * format ([colorFormat]: planar I420, else semi-planar NV12, which the flexible format means on the encoders that take
+ * buffers), its [stride] and [sliceHeight] (each the frame's own size where it says none or less).
+ */
+internal fun bufferLayout(colorFormat: Int?, stride: Int?, sliceHeight: Int?, width: Int, height: Int): BufferLayout =
+    BufferLayout(
+        stride = stride?.takeIf { it >= width } ?: width,
+        sliceHeight = sliceHeight?.takeIf { it >= height } ?: height,
+        semiPlanar = colorFormat != COLOR_PLANAR && colorFormat != COLOR_PACKED_PLANAR,
+    )
+
+/**
+ * Copies [yuv] (a [width] × [height] frame: NV12 for a semi-planar layout, else I420) into [dst] as [layout] lays it
+ * out; how many bytes it takes there (cut to what [dst] holds).
+ */
+internal fun fillBuffer(dst: ByteBuffer, yuv: ByteArray, width: Int, height: Int, layout: BufferLayout): Int {
+    val (cw, ch) = (width + 1) / 2 to (height + 1) / 2
+    val luma = layout.stride * layout.sliceHeight
+    copyAt(dst, 0, layout.stride, yuv, 0, width, height)
+    if (layout.semiPlanar) {
+        copyAt(dst, luma, layout.stride, yuv, width * height, cw * 2, ch)
+        return minOf(dst.limit(), luma + layout.stride * (ch - 1) + cw * 2)
+    }
+    val half = (layout.stride + 1) / 2
+    val quarter = half * ((layout.sliceHeight + 1) / 2)
+    copyAt(dst, luma, half, yuv, width * height, cw, ch)
+    copyAt(dst, luma + quarter, half, yuv, width * height + cw * ch, cw, ch)
+    return minOf(dst.limit(), luma + quarter + half * (ch - 1) + cw)
+}
+
+/** Rows of [rowLength] bytes of [src] (from [from]) into [dst] from [at], each [stride] after the one before, cut to what [dst] holds. */
+private fun copyAt(dst: ByteBuffer, at: Int, stride: Int, src: ByteArray, from: Int, rowLength: Int, rows: Int) {
+    for (y in 0 until rows) {
+        val start = at + y * stride
+        val n = minOf(rowLength, dst.limit() - start, src.size - (from + y * rowLength))
+        if (n <= 0) return
+        dst.position(start)
+        dst.put(src, from + y * rowLength, n)
+    }
+}
+
 /** Tries [tries] in order until [start] gives one (it throws for a try that doesn't start). */
 internal fun <T> firstThatStarts(tries: List<EncoderTry>, start: (EncoderTry) -> T): Started<T> {
     val refused = mutableListOf<String>()
@@ -130,6 +200,13 @@ class VideoEncoder(private val s: Session, private val info: ExportJobInfo) {
     /** The encoder's input pictures' layout, found on the first one. */
     private var layout: ChromaLayout? = null
 
+    /** Its input buffers' layout, for pictures that don't hold a frame (found on the first such). */
+    private var buffers: BufferLayout? = null
+
+    /** The last picture the encoder gave out's time, to tell once when it gives them out of order (frames reordered). */
+    private var lastOut = Long.MIN_VALUE
+    private var toldReordered = false
+
     /** Where the time went, ms: waiting for the core's frames, copying them in, waiting for the encoder. */
     private var framesMs = 0L
     private var copyMs = 0L
@@ -160,6 +237,10 @@ class VideoEncoder(private val s: Session, private val info: ExportJobInfo) {
                 logLine(LogLevel.INFO, "export", "movie encoder ${t.name} (${t.ask}, ${t.bitRate} b/s) for ${width}x$height" + if (pick == null) ", the system picked none" else "")
                 // (each encoder finds its own input pictures' layout, and is given its own time)
                 layout = null
+                buffers = null
+                lastOut = Long.MIN_VALUE
+                toldReordered = false
+                logLine(LogLevel.INFO, "export", "movie encoder's input: ${runCatching { codec.inputFormat.toString() }.getOrElse { "not said" }}")
                 lastProgress = SystemClock.uptimeMillis()
                 encode(codec, progress, cancelled) { reached = true }
             },
@@ -192,17 +273,27 @@ class VideoEncoder(private val s: Session, private val info: ExportJobInfo) {
                 checkStalled("taking frames")
                 index = codec.dequeueInputBuffer(TIMEOUT)
             }
-            val image = codec.getInputImage(index) ?: error("the encoder gave no picture to fill")
-            val layout = layout ?: layoutOf(image).also { layout = it }
+            // the encoder's picture where it holds a whole frame, else its buffer as its input format lays it out (a
+            // picture that holds nothing took no frame: the movie showed green frames)
+            val image = codec.getInputImage(index)?.takeIf { holds(it, index) }
+            val layout = image?.let { layout ?: layoutOf(it).also { found -> layout = found } }
+            val into = if (image == null) buffers ?: bufferLayoutOf(codec).also { buffers = it } else null
             encoderMs += SystemClock.uptimeMillis() - t
             t = SystemClock.uptimeMillis()
             // the frame as the picture lays it out where it can be copied in whole rows
-            val frame = s.exportVideoFrame(i.toUInt(), layout == ChromaLayout.INTERLEAVED) ?: error("frame $i couldn't be drawn")
+            val interleaved = if (into != null) into.semiPlanar else layout == ChromaLayout.INTERLEAVED
+            val frame = s.exportVideoFrame(i.toUInt(), interleaved) ?: error("frame $i couldn't be drawn")
             framesMs += SystemClock.uptimeMillis() - t
             t = SystemClock.uptimeMillis()
-            fill(image, frame, layout)
+            val size = if (image != null && layout != null) {
+                fill(image, frame, layout)
+                width * height * 3 / 2
+            } else {
+                val buffer = codec.getInputBuffer(index) ?: error("the encoder gave no picture or buffer to fill")
+                fillBuffer(buffer, frame, width, height, into ?: bufferLayout(null, null, null, width, height))
+            }
             copyMs += SystemClock.uptimeMillis() - t
-            codec.queueInputBuffer(index, 0, width * height * 3 / 2, ptsUs(i), 0)
+            codec.queueInputBuffer(index, 0, size, ptsUs(i), 0)
             lastProgress = SystemClock.uptimeMillis()
             t = SystemClock.uptimeMillis()
             drain(codec, out, false, cancelled, reached)
@@ -225,6 +316,37 @@ class VideoEncoder(private val s: Session, private val info: ExportJobInfo) {
     }
 
     private fun ptsUs(i: Int): Long = i.toLong() * 1_000_000L / fps
+
+    /** The input pictures told in the log so far (by their index), and whether one that holds no frame was. */
+    private val picturesTold = HashSet<Int>()
+    private var toldShort = false
+
+    /** Whether the encoder's input picture [image] (input [index]) holds a whole frame; the first of each index, and the first that doesn't, told in the log. */
+    private fun holds(image: android.media.Image, index: Int): Boolean {
+        val planes = image.planes
+        val whole = planes.size >= 3 && pictureHolds(
+            IntArray(3) { planes[it].buffer.limit() },
+            IntArray(3) { planes[it].rowStride },
+            IntArray(3) { planes[it].pixelStride },
+            width,
+            height,
+        )
+        if (picturesTold.add(index) && picturesTold.size <= 8 || (!whole && !toldShort)) {
+            val facts = planes.joinToString { "${it.buffer.limit()} bytes, rows ${it.rowStride}, pixels ${it.pixelStride}" }
+            logLine(if (whole) LogLevel.INFO else LogLevel.WARNING, "export", "movie encoder's input picture $index: ${image.width}x${image.height}, format ${image.format}; planes $facts" + if (whole) "" else "; it holds no whole frame: its buffer is filled instead")
+            if (!whole) toldShort = true
+        }
+        return whole
+    }
+
+    /** The encoder's input buffers' layout as its input format says (told in the log). */
+    private fun bufferLayoutOf(codec: MediaCodec): BufferLayout {
+        val f = runCatching { codec.inputFormat }.getOrNull()
+        fun int(key: String) = f?.takeIf { it.containsKey(key) }?.let { runCatching { it.getInteger(key) }.getOrNull() }
+        val l = bufferLayout(int(MediaFormat.KEY_COLOR_FORMAT), int(MediaFormat.KEY_STRIDE), int(MediaFormat.KEY_SLICE_HEIGHT), width, height)
+        logLine(LogLevel.INFO, "export", "movie encoder's input buffers: rows ${l.stride} bytes, ${l.sliceHeight} rows to the colour, ${if (l.semiPlanar) "interleaved" else "planar"} colour")
+        return l
+    }
 
     /** The encoder [t] names, configured and started for the job as [t] asks; throws when it won't start. */
     private fun open(t: EncoderTry): MediaCodec {
@@ -266,11 +388,12 @@ class VideoEncoder(private val s: Session, private val info: ExportJobInfo) {
         setInteger(MediaFormat.KEY_BIT_RATE, bitRate.toInt().coerceAtLeast(1))
         setInteger(MediaFormat.KEY_FRAME_RATE, fps)
         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        // no frames reordered whatever else is asked (a hint an encoder that doesn't know it passes over)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
         if (ask == EncoderAsk.BARE) return@apply
         setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
         setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
         if (ask == EncoderAsk.HIGH_PROFILE) setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
     }
 
@@ -355,6 +478,11 @@ class VideoEncoder(private val s: Session, private val info: ExportJobInfo) {
                         if (out.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                             s.exportVideoConfig(bytes)
                         } else {
+                            if (out.presentationTimeUs < lastOut && !toldReordered) {
+                                toldReordered = true
+                                logLine(LogLevel.INFO, "export", "the movie encoder gives its pictures out of order (frames reordered), at ${out.presentationTimeUs} us after $lastOut us")
+                            }
+                            lastOut = maxOf(lastOut, out.presentationTimeUs)
                             s.exportVideoSample(bytes, out.presentationTimeUs, out.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
                         }
                     }
