@@ -352,12 +352,14 @@ impl Editor {
 
     // ---- the More menu ----
 
-    /// What the More menu offers now: Copy; Cut with a layer to cut from; Paste with something
+    /// What the More menu offers now: Copy; Cut with a layer to cut from (not a text or a symbol
+    /// layer with a selection: its picture is its text's or its clip's); Paste with something
     /// copied (layers here, or a picture another app copied since); Invert and Soft Edge with a
     /// selection of at least one area.
     pub fn selection_actions(&self) -> Vec<SelectionAction> {
         let mut out = vec![SelectionAction::Copy];
-        if self.current_drawing().is_some_and(|d| d.layers.get(self.selected_drawing_layer()).is_some()) {
+        let layer = self.current_drawing().and_then(|d| d.layers.get(self.selected_drawing_layer()));
+        if layer.is_some_and(|l| self.sel.area.is_none() || !(l.is_text() || l.is_symbol())) {
             out.push(SelectionAction::Cut);
         }
         if self.can_paste_layers() || self.system_picture_first() {
@@ -403,8 +405,26 @@ impl Editor {
             // a drawing keeps one layer: the last one is cleared instead
             return self.delete_drawing_layer(i) || self.clear_drawing_layer(i);
         }
-        // the selected part of a vector or path layer isn't cut out yet; a symbol's picture is its
-        // clip's, a text's its text's
+        // a vector layer's, a path layer's or a vector group's part: cut along the selection's
+        // outline (as the transform tool cuts it), a layer of the same kind holding what lies inside
+        if let Some(sel) = self.sel.area.clone()
+            && let Some((copy, parts)) = self.selected_vector_part(i, &sel)
+        {
+            if copy.is_empty() {
+                self.notice = Some(NOTHING_SELECTED.into());
+                self.changed();
+                return false;
+            }
+            self.put_on_clipboard(Copied::Layers(copy));
+            return self.step(if cut { Step::SelectionCut } else { Step::SelectionCopied }, |e| {
+                if cut {
+                    e.leave_outside(&parts);
+                }
+                e.set_selection(None);
+                true
+            });
+        }
+        // a symbol's picture is its clip's, a text's its text's
         if l.is_vector() || l.is_symbol() || l.is_path() || l.is_text() {
             return false;
         }
@@ -715,6 +735,142 @@ mod tests {
         assert!(e.undo());
         assert_eq!(layers(&e)[0].pixels.pixel(45, 50), BLACK);
         assert!(e.has_selection());
+    }
+
+    /// A level line from (20, y) to (180, y), its points 10 apart, stroked.
+    fn line(y: f32) -> tooncraft_engine::vector::VectorShape {
+        use tooncraft_engine::vector::path::{PathPoint, Subpath};
+        tooncraft_engine::vector::VectorShape {
+            subpaths: vec![Subpath {
+                points: (0..=16).map(|i| PathPoint::corner(20.0 + i as f32 * 10.0, y)).collect(),
+                closed: false,
+            }],
+            stroke: tooncraft_engine::vector::Paint::Colour(tooncraft_engine::colour::Rgba::new(0.0, 0.0, 0.0, 1.0)),
+            stroke_width: 2.0,
+            ..Default::default()
+        }
+    }
+
+    /// An editor (200 × 100 shown 1:1) holding, from the top, an open vector group of two path
+    /// layers (lines at y 30 and 70), a vector layer (a line at y 50) and a text layer; the
+    /// selection tool in hand and the left half of the canvas selected.
+    fn vector_editor() -> Editor {
+        use tooncraft_engine::groups::Group;
+        use tooncraft_engine::vector::VectorArt;
+        use tooncraft_engine::vector::path_layer::PathArt;
+        let mut p = Project::new("t", 200, 100, 24);
+        let mut group = p.new_layer_group("Group");
+        group.group = Some(Group { collapsed: false, ..Group::default() });
+        let mut a = p.new_path_layer("Upper", PathArt { shape: line(30.0), ..PathArt::default() });
+        let mut b = p.new_path_layer("Lower", PathArt { shape: line(70.0), ..PathArt::default() });
+        (a.depth, b.depth) = (1, 1);
+        let mut v = p.new_vector_layer("Vector");
+        v.vector = Some(VectorArt { shapes: vec![line(50.0)] });
+        v.redraw();
+        let t = p.new_text_layer("Text", tooncraft_engine::text::TextArt::default());
+        let d = &mut p.scenes[0].layers[0].drawings[0];
+        d.layers = vec![group, a, b, v, t];
+        d.settle_groups();
+        let mut e = Editor::new(p);
+        e.set_viewport(Viewport { width: 300.0, height: 200.0, density: 1.0, insets: [0.0; 4] });
+        e.view = tooncraft_engine::view::View::from_affine(Affine::IDENTITY);
+        e.pick_tool(Tool::Selection);
+        e.set_selection_mode(SelectionMode::Rectangle);
+        stroke(&mut e, &[(0.0, 0.0), (100.0, 100.0)]);
+        assert!(e.has_selection());
+        e
+    }
+
+    /// The least and most x of layer `l`'s lines' points (its shapes' or its path's).
+    fn xs(l: &tooncraft_engine::project::DrawingLayer) -> (f32, f32) {
+        let shapes = match (&l.vector, &l.path) {
+            (Some(v), _) => v.shapes.clone(),
+            (_, Some(p)) => vec![p.shape.clone()],
+            _ => Vec::new(),
+        };
+        let all: Vec<f32> =
+            shapes.iter().flat_map(|s| s.subpaths.iter().flat_map(|r| r.points.iter().map(|q| q.at.x))).collect();
+        (all.iter().copied().fold(f32::MAX, f32::min), all.iter().copied().fold(f32::MIN, f32::max))
+    }
+
+    fn near(a: (f32, f32), b: (f32, f32)) -> bool {
+        (a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0
+    }
+
+    /// A tester's "there's no copy and paste": a selection's Copy and Cut did nothing on a vector
+    /// layer (they only took pixels). They take the selected part of a vector layer's lines, cut
+    /// along the selection's outline, into a vector layer of their own; Cut leaves the rest; Paste
+    /// brings the part back above; one undo step each.
+    #[test]
+    fn copy_and_cut_take_the_selected_part_of_a_vector_layer() {
+        let mut e = vector_editor();
+        e.select_drawing_layer(3);
+        let layers = |e: &Editor| e.current_drawing().unwrap().layers.clone();
+        assert!(e.selection_actions().contains(&SelectionAction::Cut));
+        // copy: the clipboard holds the left half, the layer is as it was, the selection gone
+        assert!(e.selection_action(SelectionAction::Copy));
+        assert!(!e.has_selection());
+        assert!(near(xs(&layers(&e)[3]), (20.0, 180.0)));
+        assert!(e.selection_action(SelectionAction::Paste));
+        let l = layers(&e);
+        assert_eq!(l.len(), 6);
+        let pasted = &l[e.selected_drawing_layer()];
+        assert!(pasted.vector.is_some(), "a vector layer of its own");
+        assert!(near(xs(pasted), (20.0, 100.0)), "{:?}", xs(pasted));
+        assert!(e.undo() && e.undo());
+        // cut: the layer keeps the right half; undone, the whole line and the selection back
+        assert!(e.has_selection());
+        e.select_drawing_layer(3);
+        assert!(e.selection_action(SelectionAction::Cut));
+        assert!(near(xs(&layers(&e)[3]), (100.0, 180.0)), "{:?}", xs(&layers(&e)[3]));
+        assert!(e.undo());
+        assert!(near(xs(&layers(&e)[3]), (20.0, 180.0)));
+        assert!(e.has_selection());
+    }
+
+    /// The same on a vector group: the copy is the group with each path's selected part, Cut
+    /// leaves each path the rest; a path layer wholly inside goes with the cut.
+    #[test]
+    fn copy_and_cut_take_the_selected_part_of_a_vector_group_s_paths() {
+        let mut e = vector_editor();
+        e.select_drawing_layer(0);
+        let group = e.current_drawing().unwrap().layers[0].id;
+        assert!(e.selection_action(SelectionAction::Cut));
+        let l = e.current_drawing().unwrap().layers.clone();
+        assert_eq!(l.len(), 5);
+        assert!(near(xs(&l[1]), (100.0, 180.0)) && near(xs(&l[2]), (100.0, 180.0)), "{:?} {:?}", xs(&l[1]), xs(&l[2]));
+        assert!(e.paste());
+        let l = e.current_drawing().unwrap().layers.clone();
+        assert_eq!(l.len(), 8, "the group and its two paths pasted");
+        let g = l.iter().position(|x| x.is_group() && x.id != group).unwrap();
+        let parts: Vec<_> = l.iter().skip(g + 1).take(2).collect();
+        assert!(
+            parts.iter().all(|p| p.is_path() && near(xs(p), (20.0, 100.0))),
+            "{:?}",
+            parts.iter().copied().map(xs).collect::<Vec<_>>()
+        );
+        // a path wholly inside: cut, its layer goes
+        let mut e = vector_editor();
+        e.set_selection(Some(tooncraft_engine::selection::Selection::of(Shape::Rect([0.0, 0.0, 200.0, 40.0]))));
+        e.select_drawing_layer(0);
+        assert!(e.selection_action(SelectionAction::Cut));
+        let names: Vec<String> = e.current_drawing().unwrap().layers.iter().map(|l| l.name.clone()).collect();
+        assert_eq!(names, ["Group", "Lower", "Vector", "Text"]);
+    }
+
+    /// Nothing of a vector layer in the selection: the notice, as for pixels; a text layer with a
+    /// selection offers no Cut (its picture is its text's), without one it does.
+    #[test]
+    fn an_empty_vector_part_tells_so_and_a_text_layer_with_a_selection_offers_no_cut() {
+        let mut e = vector_editor();
+        e.set_selection(Some(tooncraft_engine::selection::Selection::of(Shape::Rect([0.0, 0.0, 200.0, 20.0]))));
+        e.select_drawing_layer(3);
+        assert!(!e.selection_action(SelectionAction::Copy));
+        assert_eq!(e.take_notice().as_deref(), Some(NOTHING_SELECTED));
+        e.select_drawing_layer(4);
+        assert!(!e.selection_actions().contains(&SelectionAction::Cut));
+        e.clear_selection();
+        assert!(e.selection_actions().contains(&SelectionAction::Cut));
     }
 
     #[test]

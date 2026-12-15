@@ -473,6 +473,100 @@ impl Editor {
             self.clear_selection();
         }
     }
+
+    /// The part of layer `i` that selection `sel` holds, for Copy and Cut, where the layer is a
+    /// vector layer, a path layer or a vector group (none for any other): the layers that copy it
+    /// (the layer, or the group with its shown members, each holding only what lies inside, its
+    /// lines and fills cut along the selection's outline as the transform tool cuts them; none
+    /// when nothing does) and the cut's layers, for [`Editor::leave_outside`].
+    pub(in crate::editor) fn selected_vector_part(
+        &self,
+        i: usize,
+        sel: &Selection,
+    ) -> Option<(Vec<DrawingLayer>, Vec<CutLayer>)> {
+        let d = self.current_drawing()?;
+        let l = d.layers.get(i)?;
+        if !(l.is_vector() || l.is_path() || d.is_vector_group(i)) {
+            return None;
+        }
+        let c = self.make_cut(i, l.id, sel)?;
+        if c.bounds.is_none() {
+            return Some((Vec::new(), c.layers));
+        }
+        let mut copy = crate::editor::clipboard::blocks_of(&d.layers, &[i]);
+        copy.retain_mut(|m| {
+            let Some(part) = c.layers.iter().find(|p| p.layer == m.id) else { return m.is_group() };
+            match &part.parts {
+                Parts::Path { inside: Some(runs), outside, corners, .. } => {
+                    // a path cut in two keeps no corner of its own (its runs are rounded)
+                    let corners = if outside.is_none() { corners.clone() } else { BTreeMap::new() };
+                    write_path(m, runs.clone(), corners);
+                    true
+                }
+                Parts::Path { inside: None, .. } => false,
+                Parts::Shapes { inside, .. } => {
+                    if let Some(art) = m.vector.as_mut() {
+                        art.shapes = inside.clone();
+                    }
+                    m.redraw();
+                    !inside.is_empty()
+                }
+            }
+        });
+        Some((copy, c.layers))
+    }
+
+    /// Cut: the layers of `parts` (unlocked) left with what lay outside the selection; a path
+    /// layer left with nothing goes (a drawing's only layer keeps an empty path). Whether anything
+    /// changed.
+    pub(in crate::editor) fn leave_outside(&mut self, parts: &[CutLayer]) -> bool {
+        let Some(d) = self.current_drawing_mut() else { return false };
+        let mut changed = false;
+        let mut emptied = Vec::new();
+        for p in parts.iter().filter(|p| !p.locked) {
+            let Some(t) = d.layers.iter().position(|l| l.id == p.layer) else { continue };
+            let Some(l) = d.layers.get_mut(t) else { continue };
+            match &p.parts {
+                // wholly outside: as it was
+                Parts::Path { inside: None, .. } => {}
+                Parts::Path { outside: Some(runs), .. } => {
+                    write_path(l, runs.clone(), BTreeMap::new());
+                    changed = true;
+                }
+                Parts::Path { outside: None, .. } => {
+                    emptied.push(t);
+                    changed = true;
+                }
+                Parts::Shapes { inside, outside } => {
+                    if inside.is_empty() {
+                        continue;
+                    }
+                    if let Some(art) = l.vector.as_mut() {
+                        art.shapes = outside.clone();
+                    }
+                    l.redraw();
+                    l.settle_pivot();
+                    changed = true;
+                }
+            }
+        }
+        emptied.sort_unstable();
+        for t in emptied.into_iter().rev() {
+            if d.layers.len() > 1 {
+                d.layers.remove(t);
+            } else if let Some(l) = d.layers.get_mut(t) {
+                write_path(l, Vec::new(), BTreeMap::new());
+            }
+        }
+        if changed {
+            d.settle_groups();
+            for p in parts {
+                self.recentre_holders(p.layer);
+            }
+            self.changed();
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
