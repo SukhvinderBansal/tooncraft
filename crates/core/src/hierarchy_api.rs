@@ -1,7 +1,9 @@
 //! The Transform Hierarchy popover and transform rows, for the interfaces.
 
 use crate::Session;
-use crate::editor::hierarchy::{self as h, HierarchyDrop, HierarchyLists};
+use crate::editor::hierarchy::{
+    self as h, HierarchyDragView, HierarchyDrop, HierarchyHover, HierarchyList, HierarchyLists,
+};
 use crate::editor::reorder;
 
 /// The popover's measures (points; see `editor::hierarchy`), for an interface that can't read the
@@ -41,11 +43,13 @@ pub struct HierarchySizes {
     pub hint_alpha: f32,
     /// A held row lifts `lift_scale` times its size over `lift_seconds`; a press moved `hold_slop`
     /// before the hold scrolls its list instead; a lifted row follows the pointer once it moved
-    /// `drag_start`.
+    /// `drag_start`; while it is dragged the other rows slide to their places over
+    /// `slide_seconds`.
     pub lift_scale: f32,
     pub lift_seconds: f32,
     pub hold_slop: f32,
     pub drag_start: f32,
+    pub slide_seconds: f32,
     /// A transform row's cell's pattern: its tile and alpha.
     pub pattern_width: f32,
     pub pattern_height: f32,
@@ -90,6 +94,7 @@ pub fn hierarchy_sizes() -> HierarchySizes {
         lift_seconds: reorder::ANIMATION_SECONDS as f32,
         hold_slop: reorder::HOLD_SLOP,
         drag_start: reorder::START_DISTANCE,
+        slide_seconds: reorder::SLIDE_SECONDS as f32,
         pattern_width: h::PATTERN_WIDTH,
         pattern_height: h::PATTERN_HEIGHT,
         pattern_alpha: h::PATTERN_ALPHA,
@@ -113,6 +118,20 @@ impl Session {
     /// lands.
     pub fn hierarchy_drop_at(&self, y: f32) -> HierarchyDrop {
         self.edit(|e| e.hierarchy_drop_at(y))
+    }
+
+    /// Row `id` dragged out of list `from` with the pointer over list `over` (none: neither) `y`
+    /// below its first row's top (its scroll taken in), while it would have landed as `was` said:
+    /// where the lists' rows show and where it would land now.
+    pub fn hierarchy_drag(
+        &self,
+        id: u64,
+        from: HierarchyList,
+        over: Option<HierarchyList>,
+        y: f32,
+        was: Option<HierarchyHover>,
+    ) -> HierarchyDragView {
+        self.edit(|e| e.hierarchy_drag(id, from, over, y, was))
     }
 
     /// Lands row `id` where `drop` says (one undo step, the rows moved staying where they show);

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,7 +39,8 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.tooncraft.canvas.CanvasViewModel
-import io.github.artcraftandroid.tooncraft.core.HierarchyDrop
+import io.github.artcraftandroid.tooncraft.core.HierarchyDragView
+import io.github.artcraftandroid.tooncraft.core.HierarchyList
 import io.github.artcraftandroid.tooncraft.core.HierarchyRow
 import io.github.artcraftandroid.tooncraft.core.HierarchySizes
 import io.github.artcraftandroid.tooncraft.core.Icon
@@ -54,8 +56,8 @@ private data class HeldRow(val id: ULong, val list: Int, val pointer: Offset, va
  * The Transform Hierarchy popover above ([anchorX], [anchorY]) (the hierarchy button's top
  * middle): the title, the two lists' labels, every row not in the scene's transform hierarchy and
  * the hierarchy's tree on its own ground (when empty its icon and hint). A row held a moment lifts
- * and can be dragged from one list to the other or within the tree; where it lands and what that
- * does are the core's.
+ * and can be dragged from one list to the other or within the tree, the rows sliding to make room
+ * where it would land; where they show, where it lands and what that does are the core's.
  */
 @Composable
 fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: Float, anchorY: Float, onClose: () -> Unit) {
@@ -64,7 +66,25 @@ fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: F
     val latest by rememberUpdatedState(listOf(lists.all, lists.tree))
     val scroll = remember { mutableStateListOf(0f, 0f) }
     var held by remember { mutableStateOf<HeldRow?>(null) }
+    // while a row is dragged: where the core puts the rows and where it would land
+    var view by remember { mutableStateOf<HierarchyDragView?>(null) }
     val measurer = rememberTextMeasurer()
+    // each row's top in its list (none: not drawn), sliding to where the core puts it
+    val tops = HashMap<Pair<Int, ULong>, Float?>()
+    listOf(lists.all, lists.tree).forEachIndexed { k, rows ->
+        val placed = view?.let { if (k == 0) it.allTops else it.treeTops }
+        rows.forEachIndexed { i, row ->
+            key(k, row.id) {
+                val target = if (placed != null) placed.getOrNull(i) else i * z.row
+                val slid by animateFloatAsState(
+                    target ?: (i * z.row),
+                    tween((z.slideSeconds * 1000f).toInt(), easing = FastOutSlowInEasing),
+                    label = "row",
+                )
+                tops[k to row.id] = if (target == null) null else slid
+            }
+        }
+    }
     val lift by animateFloatAsState(
         if (held != null && held?.dragging == false) z.liftScale else 1f,
         tween((z.liftSeconds * 1000f).toInt(), easing = FastOutSlowInEasing),
@@ -110,10 +130,12 @@ fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: F
                         }
                         return@awaitEachGesture
                     }
-                    // lifted: moved a little it follows the pointer; let go over the tree it lands where
-                    // the core says, over the first list (from the tree) it leaves the hierarchy
+                    // lifted: moved a little it follows the pointer, the core saying where the rows
+                    // show and where it would land; let go it lands there (over the tree in it, over
+                    // the first list from the tree out of the hierarchy; elsewhere nothing happens)
                     val from = last
                     held = HeldRow(row.id, k, from, dragging = false)
+                    fun list(n: Int) = if (n == 1) HierarchyList.TREE else HierarchyList.ALL
                     try {
                         while (true) {
                             val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
@@ -121,13 +143,15 @@ fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: F
                             val p = units(change.position)
                             val now = held ?: break
                             held = now.copy(pointer = p, dragging = now.dragging || (p - from).getDistance() > z.dragStart)
+                            if (held?.dragging == true) {
+                                val over = listAt(z, p)
+                                val y = if (over != null) p.y - z.listsTop + scroll[over] else 0f
+                                view = s.hierarchyDrag(row.id, list(k), over?.let { list(it) }, y, view?.hover)
+                            }
                             if (!change.pressed) {
-                                if (held?.dragging == true) {
-                                    when (listAt(z, p)) {
-                                        1 -> s.hierarchyDrop(row.id, s.hierarchyDropAt(p.y - z.listsTop + scroll[1]))
-                                        0 -> if (k == 1) s.hierarchyDrop(row.id, HierarchyDrop.Remove)
-                                        else -> {}
-                                    }
+                                val drop = view?.hover?.drop
+                                if (held?.dragging == true && drop != null) {
+                                    s.hierarchyDrop(row.id, drop)
                                     vm.changed()
                                 }
                                 break
@@ -135,6 +159,7 @@ fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: F
                         }
                     } finally {
                         held = null
+                        view = null
                     }
                 }
             },
@@ -165,20 +190,13 @@ fun HierarchyPopover(s: Session, vm: CanvasViewModel, screenW: Float, anchorX: F
                 val area = areas[k]
                 val rows = if (k == 0) lists.all else lists.tree
                 clipRect(area.left, area.top, area.right, area.bottom) {
-                    // a row dragged out of the tree takes what is under it along, out of sight
-                    var riding: UInt? = null
+                    // each where it slides to (the dragged row and what rides along under it nowhere)
                     rows.forEachIndexed { i, row ->
-                        val depth = riding
-                        if (depth != null && row.depth > depth) return@forEachIndexed
-                        riding = null
-                        val y = area.top + (i * z.row - scroll[k]) * u
+                        val rowTop = tops[k to row.id] ?: return@forEachIndexed
+                        val y = area.top + (rowTop - scroll[k]) * u
                         if (y > area.bottom || y + z.row * u < area.top) return@forEachIndexed
                         val mine = now != null && now.id == row.id && now.list == k
-                        when {
-                            mine && now.dragging -> riding = row.depth
-                            mine -> {}
-                            else -> hierarchyRow(measurer, z, row, k == 1, area.left, y, area.width)
-                        }
+                        if (!mine) hierarchyRow(measurer, z, row, k == 1, area.left, y, area.width)
                     }
                 }
             }

@@ -1,24 +1,30 @@
 //! The Transform Hierarchy popover in egui (from the timeline's hierarchy button, or a transform
 //! row's cell menu) and a transform row's cell. The popover lists every row not in the scene's
 //! transform hierarchy beside the hierarchy's tree; a row held a moment lifts and can be dragged
-//! from one list to the other or within the tree. What the lists hold, where a row lands and what
+//! from one list to the other or within the tree, the rows sliding to make room where it would
+//! land. What the lists hold, where the rows show while one is dragged, where it lands and what
 //! landing does are the core's.
 
 use egui::emath::TSTransform;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, CornerRadius, FontId, LayerId, Order, Painter, Pos2, Rect, Ui, pos2, vec2};
-use tooncraft_core::{HierarchyDrop, HierarchyRow, HierarchySizes, Session, chrome, hierarchy_hint, hierarchy_sizes};
+use tooncraft_core::{
+    HierarchyDragView, HierarchyHover, HierarchyList, HierarchyRow, HierarchySizes, Session, chrome, hierarchy_hint,
+    hierarchy_sizes,
+};
 
 use crate::icons::{self, Icon};
 use crate::ui::{c, theme};
 
 /// The popover's own state: where the hierarchy button's top middle is (the popover points at
-/// it), how far each list is scrolled (the first list, then the tree), and a press on a row.
+/// it), how far each list is scrolled (the first list, then the tree), a press on a row, and
+/// while it is dragged what the core says the lists show.
 #[derive(Default)]
 pub struct HierarchyUi {
     pub button: Pos2,
     scroll: [f32; 2],
     press: Option<Press>,
+    view: Option<HierarchyDragView>,
 }
 
 /// A press on a row: the row, its list (0 the first, 1 the tree), where and when it began, and
@@ -79,22 +85,23 @@ pub fn popover(ui: &mut Ui, session: &Session, st: &mut HierarchyUi, anchor: Pos
         for (k, area) in areas.iter().enumerate() {
             let clip = p.with_clip_rect(area.intersect(p.clip_rect()));
             let list = rows.get(k).copied().unwrap_or_default();
-            // a row dragged out of the tree takes what is under it along, out of sight
-            let mut riding: Option<u32> = None;
+            // while a row is dragged, each where the core puts it (the dragged row and what rides
+            // along under it nowhere), sliding there
+            let tops = st.view.as_ref().map(|v| if k == 0 { &v.all_tops } else { &v.tree_tops });
             for (i, row) in list.iter().enumerate() {
-                if let Some(depth) = riding {
-                    if row.depth > depth {
-                        continue;
-                    }
-                    riding = None;
-                }
-                let place = row_rect(*area, i, z.row, st.scroll.get(k).copied().unwrap_or(0.0));
+                let target = match tops {
+                    Some(tops) => match tops.get(i).copied().flatten() {
+                        Some(top) => top,
+                        None => continue,
+                    },
+                    None => i as f32 * z.row,
+                };
+                let id = ui.scope_id().with(("hierarchy row", k, row.id));
+                let top = ui.ctx().animate_value_with_time(id, target, z.slide_seconds);
+                let place = row_rect(*area, top, z.row, st.scroll.get(k).copied().unwrap_or(0.0));
                 match press.filter(|q| q.0 == row.id && q.1 == k) {
                     // its place stays empty while it follows the pointer
-                    Some((.., Phase::Dragging)) => {
-                        riding = Some(row.depth);
-                        continue;
-                    }
+                    Some((.., Phase::Dragging)) => continue,
                     // lifted: grown in its place, over the rest
                     Some((.., Phase::Lifted { at, .. })) => {
                         let t = ((now - at) / f64::from(z.lift_seconds.max(1e-3))).clamp(0.0, 1.0) as f32;
@@ -132,15 +139,17 @@ pub fn popover(ui: &mut Ui, session: &Session, st: &mut HierarchyUi, anchor: Pos
     })
 }
 
-/// Row `i`'s place in list `area` scrolled by `scroll`, rows `height` tall.
-fn row_rect(area: Rect, i: usize, height: f32, scroll: f32) -> Rect {
-    Rect::from_min_size(pos2(area.left(), area.top() + i as f32 * height - scroll), vec2(area.width(), height))
+/// The place in list `area` scrolled by `scroll` of a row `height` tall whose top is `top` below the
+/// list's first row's.
+fn row_rect(area: Rect, top: f32, height: f32, scroll: f32) -> Rect {
+    Rect::from_min_size(pos2(area.left(), area.top() + top - scroll), vec2(area.width(), height))
 }
 
 /// The lists' presses: the wheel scrolls the list under the pointer; a press on a row held
 /// [`HierarchySizes::hold`] lifts it, moved first it scrolls its list; a lifted row moved follows
-/// the pointer, and let go over the tree it lands where the core says, over the first list (from
-/// the tree) it leaves the hierarchy, anywhere else nothing happens.
+/// the pointer, the core saying where the rows show and where it would land, and let go it lands
+/// there (over the tree in it, over the first list from the tree out of the hierarchy; anywhere
+/// else nothing happens).
 fn input(
     ui: &Ui,
     session: &Session,
@@ -158,7 +167,7 @@ fn input(
             i.smooth_scroll_delta.y,
         )
     });
-    let HierarchyUi { scroll, press, .. } = st;
+    let HierarchyUi { scroll, press, view, .. } = st;
     for (k, (area, list)) in areas.iter().zip(rows).enumerate() {
         let Some(s) = scroll.get_mut(k) else { continue };
         if press.is_none() && ui.rect_contains_pointer(*area) {
@@ -197,19 +206,24 @@ fn input(
         Phase::Lifted { from, .. } if (p - from).length() > z.drag_start => q.phase = Phase::Dragging,
         _ => {}
     }
+    if q.phase == Phase::Dragging {
+        // the list under the pointer, the pointer from its first row's top
+        let over = areas.iter().position(|a| a.contains(p));
+        let y = over.and_then(|k| Some(p.y - areas.get(k)?.top() + scroll.get(k)?)).unwrap_or(0.0);
+        let list = |k: usize| if k == 1 { HierarchyList::Tree } else { HierarchyList::All };
+        let was: Option<HierarchyHover> = view.as_ref().map(|v| v.hover);
+        *view = Some(session.hierarchy_drag(q.id, list(q.list), over.map(list), y, was));
+    }
     if down {
         return;
     }
-    if q.phase == Phase::Dragging {
-        let [all, tree] = areas;
-        if tree.contains(p) {
-            let y = p.y - tree.top() + scroll.get(1).copied().unwrap_or(0.0);
-            session.hierarchy_drop(q.id, session.hierarchy_drop_at(y));
-        } else if all.contains(p) && q.list == 1 {
-            session.hierarchy_drop(q.id, HierarchyDrop::Remove);
-        }
+    if q.phase == Phase::Dragging
+        && let Some(drop) = view.as_ref().and_then(|v| v.hover.drop)
+    {
+        session.hierarchy_drop(q.id, drop);
     }
     *press = None;
+    *view = None;
 }
 
 /// A row of either list in `rect`: its ground from its indent (in the tree, the tree's row ground

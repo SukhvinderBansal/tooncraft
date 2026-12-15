@@ -4400,3 +4400,70 @@ fn the_hierarchy_popovers_long_names_end_inside_their_rows() {
             && tree.width() > 0.8 * (z.width - z.all_width - 14.0 - z.tree_name_x)
     );
 }
+
+#[test]
+fn a_row_dragged_in_the_hierarchy_popover_makes_room_where_it_lands() {
+    use tooncraft_core::{HierarchyDrop, RowAddItem, hierarchy_sizes};
+    let ctx = context();
+    let session = Session::new();
+    session.set_timeline_expanded(true);
+    // "Transform" in the tree, "Layer 1" beside it in the first list
+    assert!(session.row_add(RowAddItem::TransformLayer));
+    let t = session.hierarchy_lists().all.iter().find(|r| r.name == "Transform").map(|r| r.id).unwrap();
+    assert!(session.hierarchy_drop(t, HierarchyDrop::Root));
+    let mut state = UiState::default();
+    state.popover = Some(Popover::Hierarchy);
+    let screen = (1440.0, 900.0);
+    let mut run = |ui: &mut egui::Ui| ui::editor(ui, &session, &mut state);
+    frames(&ctx, screen, 3, &mut run);
+    let z = hierarchy_sizes();
+    // the card's top left, from its "All Layers" label
+    let texts = texts_drawn(&ctx, screen, &mut run);
+    let label = texts.iter().find(|(t, _)| t == "All Layers").map(|(_, r)| *r).expect("the popover shows");
+    let card = egui::pos2(label.left() - z.title_left, label.center().y - z.labels_top - z.label_height / 2.0);
+    let tree_x = card.x + (z.all_width + z.width) / 2.0;
+    let lists_top = card.y + z.lists_top;
+    let at = |x: f32, y: f32| egui::pos2(x, y);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let middle_of = |texts: &[(String, egui::Rect)], name: &str| {
+        texts.iter().find(|(t, r)| t == name && r.left() > card.x + z.all_width).map(|(_, r)| r.center().y)
+    };
+    // "Layer 1" held (0.3 s) and dragged onto the tree's first row's upper edge: the row there
+    // slides down a row to make room above it
+    let from = at(card.x + z.all_width / 2.0, lists_top + z.row / 2.0);
+    let to = at(tree_x, lists_top + 3.0);
+    feed_at(&ctx, screen, vec![egui::Event::PointerMoved(from), button(from, true)], &mut run);
+    frames(&ctx, screen, 3, &mut run);
+    let mid = from + (to - from) / 2.0;
+    feed_at(&ctx, screen, vec![egui::Event::PointerMoved(mid), egui::Event::PointerMoved(to)], &mut run);
+    feed_at(&ctx, screen, vec![egui::Event::PointerMoved(to)], &mut run);
+    frames(&ctx, screen, 6, &mut run);
+    let texts = texts_drawn(&ctx, screen, &mut run);
+    let shown = middle_of(&texts, "Transform").expect("the tree's row shows");
+    assert!((shown - (lists_top + z.row * 1.5)).abs() < 6.0, "Transform at {shown}, not a row down");
+    // let go: it lands there, above it
+    feed_at(&ctx, screen, vec![button(to, false)], &mut run);
+    frames(&ctx, screen, 6, &mut run);
+    let tree = |s: &Session| s.hierarchy_lists().tree.iter().map(|r| (r.name.clone(), r.depth)).collect::<Vec<_>>();
+    assert_eq!(tree(&session), [("Layer 1".to_owned(), 0), ("Transform".to_owned(), 0)]);
+    // "Layer 1" held in the tree: its place closes, "Transform" sliding up into it; dragged onto
+    // that row's middle it goes in under it
+    let from = at(tree_x, lists_top + z.row / 2.0);
+    feed_at(&ctx, screen, vec![egui::Event::PointerMoved(from), button(from, true)], &mut run);
+    frames(&ctx, screen, 3, &mut run);
+    let over = at(tree_x, lists_top + z.row * 0.8);
+    feed_at(&ctx, screen, vec![egui::Event::PointerMoved(over)], &mut run);
+    feed_at(&ctx, screen, vec![egui::Event::PointerMoved(over)], &mut run);
+    frames(&ctx, screen, 6, &mut run);
+    let texts = texts_drawn(&ctx, screen, &mut run);
+    let shown = middle_of(&texts, "Transform").expect("the tree's row shows");
+    assert!((shown - (lists_top + z.row / 2.0)).abs() < 6.0, "Transform at {shown}, not in the closed place");
+    feed_at(&ctx, screen, vec![button(over, false)], &mut run);
+    frames(&ctx, screen, 2, &mut run);
+    assert_eq!(tree(&session), [("Transform".to_owned(), 0), ("Layer 1".to_owned(), 1)]);
+}

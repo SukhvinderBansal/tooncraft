@@ -117,6 +117,34 @@ pub enum HierarchyDrop {
     Into { id: u64 },
 }
 
+/// The popover's two lists: the rows not in the hierarchy, and its tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum HierarchyList {
+    All,
+    Tree,
+}
+
+/// Where a row dragged in the popover would land with the pointer where it is: the list it is
+/// over (none: over neither), where that list makes room for it (before which of the rows still
+/// showing there; their count: after the last; none when it goes into a row or nowhere), and what
+/// letting go there does (none: nothing, it goes back).
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct HierarchyHover {
+    pub list: Option<HierarchyList>,
+    pub gap: Option<u32>,
+    pub drop: Option<HierarchyDrop>,
+}
+
+/// What the popover's lists show while a row is dragged: where each row of the first list and of
+/// the tree shows, its top from its list's first row's top (the list's scroll left out; none for
+/// the row dragged and, in the tree, the rows riding along under it), and where it would land.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct HierarchyDragView {
+    pub all_tops: Vec<Option<f32>>,
+    pub tree_tops: Vec<Option<f32>>,
+    pub hover: HierarchyHover,
+}
+
 /// A transform row's cell menu's one item.
 pub const EDIT_HIERARCHY: &str = "Edit Transform Hierarchy";
 
@@ -182,6 +210,60 @@ impl Editor {
         }
     }
 
+    /// Row `id` dragged out of list `from`, the pointer over list `over` (none: over neither) `y`
+    /// below that list's first row's top (its scroll taken in), while it would have landed as
+    /// `was` says: where the lists' rows show and where it would land now. Its place closes (in
+    /// the tree with the rows under it, which ride along). Over the first list the rows make room
+    /// above the row under the pointer's upper half and below its lower half; from the tree, let
+    /// go there it leaves the hierarchy (from the first list nothing changes). Over the tree: on a
+    /// row's upper [`BESIDE_SHARE`] room opens above it (beside it), on the rest no room opens (it
+    /// goes in under it), below the rows room opens after the last (a root). Over the room made,
+    /// it lands where it would have.
+    pub fn hierarchy_drag(
+        &self,
+        id: Id,
+        from: HierarchyList,
+        over: Option<HierarchyList>,
+        y: f32,
+        was: Option<HierarchyHover>,
+    ) -> HierarchyDragView {
+        let lists = self.hierarchy_lists();
+        let all_gone = gone(&lists.all, id, from == HierarchyList::All, false);
+        let tree_gone = gone(&lists.tree, id, from == HierarchyList::Tree, true);
+        let hover = match over {
+            None => HierarchyHover { list: None, gap: None, drop: None },
+            Some(list) => {
+                let (rows, hidden) = match list {
+                    HierarchyList::All => (&lists.all, &all_gone),
+                    HierarchyList::Tree => (&lists.tree, &tree_gone),
+                };
+                let shown: Vec<Id> = rows.iter().zip(hidden).filter(|(_, h)| !**h).map(|(r, _)| r.id).collect();
+                let was = was.filter(|w| w.list == Some(list));
+                hover_at(list, &shown, y, was, from)
+            }
+        };
+        let tops = |list: HierarchyList, hidden: &[bool]| -> Vec<Option<f32>> {
+            let gap = hover.gap.filter(|_| hover.list == Some(list)).map(|g| g as usize);
+            let mut k = 0usize;
+            hidden
+                .iter()
+                .map(|h| {
+                    if *h {
+                        return None;
+                    }
+                    let top = k as f32 * ROW + if gap.is_some_and(|at| k >= at) { ROW } else { 0.0 };
+                    k += 1;
+                    Some(top)
+                })
+                .collect()
+        };
+        HierarchyDragView {
+            all_tops: tops(HierarchyList::All, &all_gone),
+            tree_tops: tops(HierarchyList::Tree, &tree_gone),
+            hover,
+        }
+    }
+
     /// Lands row `id` where `drop` says: one undo step, every row moved staying where it shows
     /// at the current frame. False when nothing changed (or it would follow itself).
     pub fn hierarchy_drop(&mut self, id: Id, drop: HierarchyDrop) -> bool {
@@ -224,6 +306,72 @@ impl Editor {
             true
         })
     }
+}
+
+/// Which of `rows` (a list as it shows) don't show while row `id` is dragged out of it (`from`):
+/// that row and, in the tree (`tree`), the rows under it after it.
+fn gone(rows: &[HierarchyRow], id: Id, from: bool, tree: bool) -> Vec<bool> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut riding: Option<u32> = None;
+    for r in rows {
+        if let Some(depth) = riding {
+            if r.depth > depth {
+                out.push(true);
+                continue;
+            }
+            riding = None;
+        }
+        let dragged = from && r.id == id;
+        if dragged && tree {
+            riding = Some(r.depth);
+        }
+        out.push(dragged);
+    }
+    out
+}
+
+/// Where a row dragged out of list `from` lands over `list`, whose rows still showing are `shown`
+/// (in order), with the pointer `y` below its first row's top, while it would have landed as `was`
+/// (over this list) says: see [`Editor::hierarchy_drag`].
+fn hover_at(
+    list: HierarchyList,
+    shown: &[Id],
+    y: f32,
+    was: Option<HierarchyHover>,
+    from: HierarchyList,
+) -> HierarchyHover {
+    // the rows as they show with the room already made (over it, the pointer is on the top of the
+    // row after it, so the row lands there still)
+    let gap = was.and_then(|w| w.gap).map(|g| g as usize);
+    let y = if y.is_finite() { y } else { 0.0 };
+    // from the tree, let go over the first list it leaves the hierarchy
+    let remove = (list == HierarchyList::All && from == HierarchyList::Tree).then_some(HierarchyDrop::Remove);
+    let at = |gap: usize, drop: Option<HierarchyDrop>| HierarchyHover {
+        list: Some(list),
+        gap: Some(u32::try_from(gap).unwrap_or(u32::MAX)),
+        drop,
+    };
+    for (k, &id) in shown.iter().enumerate() {
+        let top = k as f32 * ROW + if gap.is_some_and(|g| k >= g) { ROW } else { 0.0 };
+        if y >= top + ROW {
+            continue;
+        }
+        // (above the first row: on its top)
+        let share = ((y - top) / ROW).max(0.0);
+        return match list {
+            HierarchyList::All => at(if share < 0.5 { k } else { k + 1 }, remove),
+            HierarchyList::Tree if share < BESIDE_SHARE => at(k, Some(HierarchyDrop::Above { id })),
+            HierarchyList::Tree => {
+                HierarchyHover { list: Some(list), gap: None, drop: Some(HierarchyDrop::Into { id }) }
+            }
+        };
+    }
+    // below the rows: after the last (in the tree a root, at the bottom)
+    let drop = match list {
+        HierarchyList::All => remove,
+        HierarchyList::Tree => Some(HierarchyDrop::Root),
+    };
+    at(shown.len(), drop)
 }
 
 /// The ground indent of a tree row `depth` deep among rows at most `deepest` deep.

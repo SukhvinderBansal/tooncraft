@@ -138,7 +138,9 @@ pub use editor::cell_strip::{GroupLoop, StripPicture};
 pub use editor::guides::{
     GuideFill, GuideHandle, GuideMenu, GuideOverlay, GuidePageLooks, GuidePath, guide_page_looks,
 };
-pub use editor::hierarchy::{HierarchyDrop, HierarchyLists, HierarchyRow};
+pub use editor::hierarchy::{
+    HierarchyDragView, HierarchyDrop, HierarchyHover, HierarchyList, HierarchyLists, HierarchyRow,
+};
 pub use editor::pipette::{PipetteLooks, PipetteLoupe};
 pub use editor::sound::SoundCard;
 pub use editor::timeline_drag::{HeaderLift, RESET_TIMELINE_HEIGHT};

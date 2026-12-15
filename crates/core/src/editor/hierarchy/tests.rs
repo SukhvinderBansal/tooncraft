@@ -281,6 +281,76 @@ fn hierarchy(e: &Editor) -> tooncraft_engine::hierarchy::Hierarchy {
 }
 
 #[test]
+fn a_row_dragged_in_the_tree_closes_its_place_and_the_rows_make_room_where_it_would_land() {
+    use HierarchyList::Tree;
+    let (e, [t, a, b, c]) = rig(1);
+    // the tree as it shows: T, then B and A under it (the last child first), C under A
+    let lists = e.hierarchy_lists();
+    assert_eq!(lists.tree.iter().map(|r| r.id).collect::<Vec<_>>(), [t, b, a, c]);
+    let drag = |y: f32, was: Option<HierarchyHover>| e.hierarchy_drag(a, Tree, Some(Tree), y, was);
+    let tops = |v: &HierarchyDragView| v.tree_tops.clone();
+    let (s, n) = (Some, None);
+    // A held: its place closes, C riding along under it; on T's upper edge room opens above T
+    let v = drag(5.0, None);
+    assert_eq!((v.hover.drop, v.hover.gap), (Some(HierarchyDrop::Above { id: t }), Some(0)));
+    assert_eq!(tops(&v), [s(50.0), s(100.0), n, n]);
+    // on the rest of T or of B: under it, no room made
+    assert_eq!(drag(30.0, None).hover.drop, Some(HierarchyDrop::Into { id: t }));
+    assert_eq!(tops(&drag(30.0, None)), [s(0.0), s(50.0), n, n]);
+    assert_eq!((drag(75.0, None).hover.drop, drag(75.0, None).hover.gap), (Some(HierarchyDrop::Into { id: b }), None));
+    // on B's upper edge: room above B
+    let above_b = drag(52.0, None);
+    assert_eq!((above_b.hover.drop, above_b.hover.gap), (Some(HierarchyDrop::Above { id: b }), Some(1)));
+    assert_eq!(tops(&above_b), [s(0.0), s(100.0), n, n]);
+    // over the room made: it lands there still; below it, on B (moved down), under B
+    assert_eq!(drag(60.0, Some(above_b.hover)).hover, above_b.hover);
+    assert_eq!(drag(110.0, Some(above_b.hover)).hover.drop, Some(HierarchyDrop::Into { id: b }));
+    // below the rows: a root, room after the last
+    let root = drag(160.0, None);
+    assert_eq!(
+        (root.hover.drop, root.hover.gap, tops(&root)),
+        (Some(HierarchyDrop::Root), Some(2), vec![s(0.0), s(50.0), n, n])
+    );
+    // over neither list: nowhere, nothing makes room; over the first list (empty) it leaves
+    let away = e.hierarchy_drag(a, Tree, None, 0.0, Some(above_b.hover));
+    assert_eq!((away.hover.drop, away.hover.list, tops(&away)), (None, None, vec![s(0.0), s(50.0), n, n]));
+    let out = e.hierarchy_drag(a, Tree, Some(HierarchyList::All), 10.0, None);
+    assert_eq!((out.hover.drop, out.hover.gap), (Some(HierarchyDrop::Remove), Some(0)));
+    // let go on B: A goes under B with C still under it
+    let mut e = e;
+    assert!(e.hierarchy_drop(a, HierarchyDrop::Into { id: b }));
+    let h = hierarchy(&e);
+    assert_eq!((h.parent_of(a), h.parent_of(c)), (Some(b), Some(a)));
+}
+
+#[test]
+fn a_row_dragged_from_the_first_list_opens_room_in_either_list_and_lands_only_in_the_tree() {
+    use HierarchyList::{All, Tree};
+    let (mut e, [t, ..]) = rig(1);
+    assert!(e.add_transform_layer());
+    assert!(e.add_transform_layer());
+    let lists = e.hierarchy_lists();
+    let (x, y) = (lists.all[0].id, lists.all[1].id);
+    let (s, n) = (Some, None);
+    // over the tree's first row's upper edge: room above it, the held row's place closed
+    let v = e.hierarchy_drag(x, All, Some(Tree), 3.0, None);
+    assert_eq!(v.hover.drop, Some(HierarchyDrop::Above { id: t }));
+    assert_eq!((v.all_tops, v.tree_tops), (vec![n, s(0.0)], vec![s(50.0), s(100.0), s(150.0), s(200.0)]));
+    // over the first list: room by the row under it (above its upper half, below its lower), but
+    // let go there nothing changes
+    let v = e.hierarchy_drag(x, All, Some(All), 10.0, None);
+    assert_eq!((v.hover.drop, v.hover.gap, v.all_tops), (None, Some(0), vec![n, s(50.0)]));
+    let v = e.hierarchy_drag(x, All, Some(All), 30.0, None);
+    assert_eq!((v.hover.drop, v.hover.gap, v.all_tops), (None, Some(1), vec![n, s(0.0)]));
+    // the other row dragged below the tree's rows: a root at the bottom, as it lands
+    let v = e.hierarchy_drag(y, All, Some(Tree), 500.0, None);
+    assert_eq!((v.hover.drop, v.hover.gap), (Some(HierarchyDrop::Root), Some(4)));
+    assert!(e.hierarchy_drop(y, HierarchyDrop::Root));
+    let tree: Vec<u64> = e.hierarchy_lists().tree.iter().map(|r| r.id).collect();
+    assert_eq!(tree.last(), Some(&y));
+}
+
+#[test]
 fn a_duplicate_follows_its_original_s_parent_and_a_lone_root_s_copy_stays_out() {
     let (mut e, [t, a, b, c]) = rig(1);
     assert!(e.duplicate_layer(1));
