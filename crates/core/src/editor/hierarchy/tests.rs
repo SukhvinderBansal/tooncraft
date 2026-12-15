@@ -451,3 +451,124 @@ fn a_parent_dragged_with_the_transform_tool_takes_its_child_along_whole_during_t
     e.go_to_frame(5);
     assert_eq!(painted(&e), (800, [70, 50, 149, 69]));
 }
+
+/// Rows "P" (a black square at 40..60) and "C" (one at 100..120) over frames 1–10, C following P
+/// in the hierarchy; the view the canvas's pixels.
+fn pair() -> Editor {
+    let mut p = Project::new("h", 200, 100, 24);
+    let black: Vec<u8> = [0, 0, 0, 255].repeat(20 * 20);
+    let mut d = p.new_drawing(1, 10);
+    d.layers[0].pixels.paste(40, 40, 20, 20, &black);
+    d.layers[0].settle_pivot();
+    p.scenes[0].layers[0].drawings = vec![d];
+    p.scenes[0].layers[0].name = "P".into();
+    let mut child = p.new_animation_layer("C");
+    let mut d = p.new_drawing(1, 10);
+    d.layers[0].pixels.paste(100, 40, 20, 20, &black);
+    d.layers[0].settle_pivot();
+    child.drawings = vec![d];
+    p.scenes[0].layers.insert(0, child);
+    let mut e = Editor::new(p);
+    e.set_viewport(Viewport { width: 300.0, height: 200.0, density: 1.0, insets: [0.0; 4] });
+    e.view = tooncraft_engine::view::View::from_affine(tooncraft_engine::geom::Affine::IDENTITY);
+    let (parent, kid) = (id_of(&e, "P"), id_of(&e, "C"));
+    assert!(e.hierarchy_drop(parent, HierarchyDrop::Root));
+    assert!(e.hierarchy_drop(kid, HierarchyDrop::Into { id: parent }));
+    e
+}
+
+/// A drag with the selected tool from `from` to `to` (screen points), through the middle.
+fn drag(e: &mut Editor, from: (f32, f32), to: (f32, f32)) {
+    assert!(e.stroke_begin(Vec2::new(from.0, from.1), 1.0));
+    e.stroke_to(Vec2::new((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0), 1.0);
+    e.stroke_to(Vec2::new(to.0, to.1), 1.0);
+    e.stroke_end();
+}
+
+#[test]
+fn a_parent_keyed_in_keyframe_mode_takes_its_child_along_between_its_keys() {
+    let mut e = pair();
+    e.set_keyframe_mode(true);
+    e.select_layer(1);
+    e.tap_tool(Tool::Pointer);
+    e.set_transform_snapping(false);
+    // P keyed 10 right on frame 1 and 50 right on frame 9
+    e.go_to_frame(1);
+    drag(&mut e, (50.0, 50.0), (60.0, 50.0));
+    e.go_to_frame(9);
+    drag(&mut e, (60.0, 50.0), (100.0, 50.0));
+    let mut moves = Vec::new();
+    for f in [1, 3, 5, 7, 9, 10] {
+        e.go_to_frame(f);
+        let p = shown_at(&mut e, 40, 40).unwrap() - Vec2::new(40.0, 40.0);
+        let c = shown_at(&mut e, 100, 40).unwrap() - Vec2::new(100.0, 40.0);
+        // the child moved as its parent did, on every frame between the keys too
+        assert!((p - c).length() < 1e-3, "frame {f}: P moved {p:?}, C {c:?}");
+        moves.push(p.x);
+    }
+    assert!((moves[0] - 10.0).abs() < 1e-3 && (moves[4] - 50.0).abs() < 1e-3, "{moves:?}");
+    assert!(moves[1] > 10.5 && moves[3] < 49.5, "{moves:?}");
+}
+
+#[test]
+fn a_child_under_a_turned_parent_follows_the_finger_when_dragged() {
+    let mut e = pair();
+    // P turned a quarter about its square's middle: C swings round with it
+    e.clip_mut().unwrap().layers[1].drawings[0].layers[0].transform.rotation = std::f32::consts::FRAC_PI_2;
+    e.clip_mut().unwrap().settle_groups();
+    let was = shown_at(&mut e, 110, 50).unwrap();
+    assert!((was - Vec2::new(50.0, 110.0)).length() < 1e-3, "{was:?}");
+    // C dragged 30 right on the screen: its middle 30 right of where it was
+    e.select_layer(0);
+    e.tap_tool(Tool::Pointer);
+    e.set_transform_snapping(false);
+    drag(&mut e, (was.x, was.y), (was.x + 30.0, was.y));
+    let now = shown_at(&mut e, 110, 50).unwrap();
+    assert!((now - was - Vec2::new(30.0, 0.0)).length() < 1e-3, "{was:?} → {now:?}");
+}
+
+#[test]
+fn a_group_of_layers_on_a_row_following_a_parent_is_boxed_where_it_shows() {
+    // "Layer 1": a drawing holding group "G" with "A" (a square at 40..60) in it, following a
+    // transform layer moved 50 right
+    let mut p = Project::new("h", 200, 100, 24);
+    let black: Vec<u8> = [0, 0, 0, 255].repeat(20 * 20);
+    let mut d = p.new_drawing(1, 10);
+    let mut g = p.new_layer_group("G");
+    g.depth = 0;
+    let mut a = p.new_drawing_layer("A");
+    a.pixels.paste(40, 40, 20, 20, &black);
+    a.settle_pivot();
+    a.depth = 1;
+    d.layers = vec![g, a];
+    d.settle_groups();
+    p.scenes[0].layers[0].drawings = vec![d];
+    let mut e = Editor::new(p);
+    e.set_viewport(Viewport { width: 300.0, height: 200.0, density: 1.0, insets: [0.0; 4] });
+    e.view = tooncraft_engine::view::View::from_affine(tooncraft_engine::geom::Affine::IDENTITY);
+    assert!(e.add_transform_layer());
+    let (t, l) = (id_of(&e, "Transform"), id_of(&e, "Layer 1"));
+    assert!(e.hierarchy_drop(t, HierarchyDrop::Root));
+    assert!(e.hierarchy_drop(l, HierarchyDrop::Into { id: t }));
+    e.clip_mut().unwrap().layers[0].transform.position = Vec2::new(50.0, 0.0);
+    e.clip_mut().unwrap().settle_groups();
+    assert_eq!(painted(&e), (400, [90, 40, 109, 59]));
+    // the transform tool's box round the group and round the layer in it: both where it shows
+    e.select_layer(1);
+    let mut boxes = Vec::new();
+    for i in [0usize, 1] {
+        e.select_drawing_layer(i);
+        e.tap_tool(Tool::Pointer);
+        let g = e.transform_gizmo().unwrap();
+        boxes.push((g.corners[0], g.corners[2]));
+        e.tap_tool(Tool::Brush);
+    }
+    let at = |x: f32, y: f32| GizmoPoint { x, y };
+    assert_eq!(boxes, [(at(90.0, 40.0), at(110.0, 60.0)); 2]);
+    // dragged 20 down, the group takes what is in it there
+    e.select_drawing_layer(0);
+    e.tap_tool(Tool::Pointer);
+    e.set_transform_snapping(false);
+    drag(&mut e, (100.0, 50.0), (100.0, 70.0));
+    assert_eq!(painted(&e), (400, [90, 60, 109, 79]));
+}

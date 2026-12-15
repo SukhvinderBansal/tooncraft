@@ -37,7 +37,7 @@ use tooncraft_engine::geom::{Affine, IRect, Vec2};
 use tooncraft_engine::groups;
 use tooncraft_engine::keyframes::{self, KeyValue, Keyframes};
 use tooncraft_engine::project::{AnimationLayer, DrawingLayer, Id};
-use tooncraft_engine::transform::{CHANNELS, Transform, mapped_bounds, parents_at};
+use tooncraft_engine::transform::{CHANNELS, Transform, mapped_bounds};
 
 use super::keys::{key, value_of};
 use super::{Editor, Snapshot};
@@ -908,16 +908,14 @@ impl Editor {
             Target::Layer(index) => {
                 let l = self.current_drawing()?.layers.get(index)?;
                 let local = self.local_frame()?;
-                // a group's own transform is drawn without its effects' changes
+                // a group's own transform is drawn without its effects' changes; then what its row
+                // hangs from (its groups of rows, or what it follows in the transform hierarchy),
+                // as the canvas draws what is in it
                 let world = if l.is_group() {
                     let row = self.clip()?.layers.get(self.layer)?;
-                    let m = l.matrix_at(local, self.fps(), false);
-                    let m = if row.groups.is_empty() {
-                        m
-                    } else {
-                        m.then(parents_at(&row.groups, i64::from(self.frame) - 1))
-                    };
-                    m.then(row.parallax_at(self.frame, l.parallax_depth(), self.effects_shown()))
+                    let fx = self.effects_shown();
+                    let m = l.matrix_at(local, self.fps(), false).then(row.parents_at_frame(self.frame, fx));
+                    m.then(row.parallax_at(self.frame, l.parallax_depth(), fx))
                 } else {
                     self.drawing_layer_world(index)?
                 };
