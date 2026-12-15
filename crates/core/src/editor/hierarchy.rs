@@ -52,9 +52,11 @@ pub const TITLE_HEIGHT: f32 = 21.0;
 pub const LABEL_HEIGHT: f32 = 18.0;
 /// The lists' rows: a name's left and size, the tree's arrow (its side, its middle's left and how
 /// far above the row's middle it sits) and the name after it (from the row's ground's left), and
-/// the ground's corners.
+/// the ground's corners. A name too long for its row ends in an ellipsis [`NAME_END`] before the
+/// row's right edge.
 pub const NAME_INSET: f32 = 14.0;
 pub const NAME_SIZE: f32 = 15.0;
+pub const NAME_END: f32 = 14.0;
 pub const ARROW_BOX: f32 = 38.0;
 pub const ARROW_X: f32 = 31.5;
 pub const ARROW_RISE: f32 = 3.5;
@@ -69,14 +71,28 @@ pub const PATTERN_WIDTH: f32 = 80.0;
 pub const PATTERN_HEIGHT: f32 = 50.0;
 pub const PATTERN_ALPHA: f32 = 0.2;
 
-/// A row of either list: the row's id and name, how deep it is in the tree (0 in the first list)
-/// and its ground's indent.
+/// A row of either list: the row's id and name, how deep it is in the tree (0 in the first list),
+/// its ground's indent, and its name's left (from the list's left) and the room the name has
+/// there (a name wider ends in an ellipsis).
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct HierarchyRow {
     pub id: u64,
     pub name: String,
     pub depth: u32,
     pub indent: f32,
+    pub name_left: f32,
+    pub name_room: f32,
+}
+
+impl HierarchyRow {
+    /// Row `id` called `name`, `depth` deep, its ground `indent` in, in the first list or (with
+    /// `tree`) the tree: its name after the tree's arrow there, in both lists ending [`NAME_END`]
+    /// before the row's right edge.
+    fn new(id: Id, name: String, depth: u32, indent: f32, tree: bool) -> HierarchyRow {
+        let (width, inset) = if tree { (POPOVER_WIDTH - ALL_WIDTH, TREE_NAME_X) } else { (ALL_WIDTH, NAME_INSET) };
+        let name_left = indent + inset;
+        HierarchyRow { id, name, depth, indent, name_left, name_room: (width - NAME_END - name_left).max(0.0) }
+    }
 }
 
 /// The popover's two lists: the rows not in the hierarchy (the timeline's order, groups' members
@@ -137,7 +153,7 @@ impl Editor {
             .layers
             .iter()
             .filter(|r| !clip.hierarchy.contains(r.id))
-            .map(|r| HierarchyRow { id: r.id, name: r.name.clone(), depth: 0, indent: 0.0 })
+            .map(|r| HierarchyRow::new(r.id, r.name.clone(), 0, 0.0, false))
             .collect();
         let shown: Vec<(Id, usize)> =
             clip.hierarchy.shown().into_iter().filter(|(id, _)| clip.layers.iter().any(|r| r.id == *id)).collect();
@@ -145,7 +161,7 @@ impl Editor {
         let tree = shown
             .into_iter()
             .filter_map(|(id, depth)| {
-                Some(HierarchyRow { id, name: name(id)?, depth: depth as u32, indent: indent(depth, deepest) })
+                Some(HierarchyRow::new(id, name(id)?, depth as u32, indent(depth, deepest), true))
             })
             .collect();
         HierarchyLists { all, tree }

@@ -5,6 +5,7 @@
 //! landing does are the core's.
 
 use egui::emath::TSTransform;
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, CornerRadius, FontId, LayerId, Order, Painter, Pos2, Rect, Ui, pos2, vec2};
 use tooncraft_core::{HierarchyDrop, HierarchyRow, HierarchySizes, Session, chrome, hierarchy_hint, hierarchy_sizes};
 
@@ -221,16 +222,18 @@ fn draw_row(p: &Painter, rect: Rect, r: &HierarchyRow, tree: bool, z: &Hierarchy
     let ground = rect.with_min_x(rect.left() + r.indent);
     p.rect_filled(ground, z.row_radius, c(t.hierarchy_row));
     let ink = c(t.foreground);
-    let x = if tree {
+    if tree {
         let middle = pos2(ground.left() + z.arrow_x, rect.center().y - z.arrow_rise);
         let arrow = Rect::from_center_size(middle, vec2(z.arrow_box, z.arrow_box));
         icons::draw_on(p, arrow, Icon::HierarchyArrow, ink, c(t.hierarchy_row));
-        ground.left() + z.tree_name_x
-    } else {
-        ground.left() + z.name_inset
-    };
+    }
+    // the name where the core puts it, ending in an ellipsis where its room runs out
+    let mut job = LayoutJob::simple_singleline(r.name.clone(), FontId::proportional(z.name_size), ink);
+    job.wrap = TextWrapping::truncate_at_width(r.name_room.max(1.0));
+    let galley = p.layout_job(job);
+    let top = rect.center().y - galley.size().y / 2.0;
     let name = p.with_clip_rect(ground.intersect(p.clip_rect()));
-    name.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, &r.name, FontId::proportional(z.name_size), ink);
+    name.galley(pos2(rect.left() + r.name_left, top), galley, ink);
 }
 
 /// A transform row's one cell from `x0` to `x1` at the row whose top is `y`: the patterned cells'

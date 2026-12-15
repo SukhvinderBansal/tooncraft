@@ -33,6 +33,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -233,18 +234,24 @@ private fun DrawScope.hierarchyRow(measurer: TextMeasurer, z: HierarchySizes, r:
     val ground = rgb(t.hierarchyRow)
     drawRoundRect(ground, Offset(gx, y), Size(w - r.indent * u, h), CornerRadius(z.rowRadius * u))
     val ink = rgb(t.foreground)
-    val nameX = if (tree) {
+    if (tree) {
         val side = z.arrowBox * u
         val cx = gx + z.arrowX * u
         val cy = y + h / 2 - z.arrowRise * u
         inset(cx - side / 2, cy - side / 2, size.width - cx - side / 2, size.height - cy - side / 2) {
             drawIcon(Icon.HIERARCHY_ARROW, ink, ground)
         }
-        gx + z.treeNameX * u
-    } else {
-        gx + z.nameInset * u
     }
-    val name = measurer.measure(r.name, TextStyle(color = ink, fontSize = (z.nameSize / fontScale).sp, fontFamily = Look.family), maxLines = 1)
+    // the name where the core puts it, ending in an ellipsis where its room runs out
+    val nameX = x + r.nameLeft * u
+    val name = measurer.measure(
+        r.name,
+        TextStyle(color = ink, fontSize = (z.nameSize / fontScale).sp, fontFamily = Look.family),
+        overflow = TextOverflow.Ellipsis,
+        softWrap = false,
+        maxLines = 1,
+        constraints = Constraints(maxWidth = (r.nameRoom * u).toInt().coerceAtLeast(1)),
+    )
     clipRect(gx, y, x + w, y + h) {
         drawText(name, topLeft = Offset(nameX, y + h / 2 - name.size.height / 2f))
     }

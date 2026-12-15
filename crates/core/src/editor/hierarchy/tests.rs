@@ -223,6 +223,33 @@ fn the_popovers_measures_and_colours_are_the_lists_and_themes() {
     assert_eq!((LIGHT.hierarchy_row, LIGHT.hierarchy_tree_ground), (LIGHT.background4, LIGHT.background2));
 }
 
+#[test]
+fn a_long_name_ends_inside_its_row_in_either_list() {
+    // a long name, as a picture imported under its file's name has
+    let mut e = editor();
+    let long = "Untitled6_20261210131402_with_more_after_it";
+    assert!(e.rename_layer(0, long));
+    assert!(e.add_transform_layer());
+    assert!(e.add_transform_layer());
+    let ids: Vec<u64> = e.clip().unwrap().layers.iter().map(|r| r.id).collect();
+    let lists = e.hierarchy_lists();
+    // the first list: the name 14 in from the row's left, its room ending 14 before its right
+    let first = lists.all.iter().find(|r| r.name == long).unwrap();
+    assert_eq!((first.name_left, first.name_room), (14.0, 150.0 - 14.0 - 14.0));
+    // the tree: after the arrow, a row deeper in moved right by its indent, the room the less
+    assert!(e.hierarchy_drop(ids[0], HierarchyDrop::Root));
+    assert!(e.hierarchy_drop(ids[1], HierarchyDrop::Into { id: ids[0] }));
+    assert!(e.hierarchy_drop(ids[2], HierarchyDrop::Into { id: ids[1] }));
+    let tree = e.hierarchy_lists().tree;
+    let rows: Vec<(u32, f32, f32)> = tree.iter().map(|r| (r.depth, r.name_left, r.name_room)).collect();
+    assert_eq!(rows, [(0, 68.5, 167.5), (1, 80.5, 155.5), (2, 92.5, 143.5)]);
+    assert_eq!(tree[2].name, long);
+    // every name ends 14 before its list's right edge
+    for r in &tree {
+        assert_eq!(r.name_left + r.name_room + NAME_END, POPOVER_WIDTH - ALL_WIDTH);
+    }
+}
+
 /// A scene of transform layer "T" (moved 50 across) over rows "A", "B" and "C" (each a drawing over
 /// frames 1–10): A and B follow T, C follows A; row `selected` selected.
 fn rig(selected: usize) -> (Editor, [u64; 4]) {

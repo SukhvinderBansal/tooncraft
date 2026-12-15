@@ -4360,3 +4360,43 @@ fn a_one_line_field_opens_all_chosen_tapped_or_opened_by_code() {
         assert_eq!((value.as_str(), done), (typed, ui::Typed::Kept));
     }
 }
+
+#[test]
+fn the_hierarchy_popovers_long_names_end_inside_their_rows() {
+    use tooncraft_core::{HierarchyDrop, RowAddItem, hierarchy_sizes};
+    let ctx = context();
+    let session = Session::new();
+    // (the popover's button is on the timeline's bar)
+    session.set_timeline_expanded(true);
+    // two rows under long names (a picture imported under its file's name), one in the tree
+    let long = "Untitled6_20261210131402_and_more_after_it";
+    let longer = format!("{long}_in_the_tree");
+    session.rename_layer(0, long.to_owned());
+    assert!(session.row_add(RowAddItem::Layer));
+    session.rename_layer(0, longer.clone());
+    let lists = session.hierarchy_lists();
+    let id = lists.all.iter().find(|r| r.name == longer).map(|r| r.id).unwrap();
+    assert!(session.hierarchy_drop(id, HierarchyDrop::Root));
+    let mut state = UiState::default();
+    state.popover = Some(Popover::Hierarchy);
+    let screen = (1440.0, 900.0);
+    frames(&ctx, screen, 3, |ui| ui::editor(ui, &session, &mut state));
+    let texts = texts_drawn(&ctx, screen, |ui| ui::editor(ui, &session, &mut state));
+    let z = hierarchy_sizes();
+    // the card's left, from its "All Layers" label
+    let label = texts.iter().find(|(t, _)| t == "All Layers").map(|(_, r)| *r).expect("the popover shows");
+    let card = label.left() - z.title_left;
+    let in_card = |name: &str| {
+        texts.iter().find(|(t, r)| t == name && r.left() > card - 2.0 && r.left() < card + z.width).map(|(_, r)| *r)
+    };
+    let first = in_card(long).expect("the first list's row shows");
+    let tree = in_card(&longer).expect("the tree's row shows");
+    // each ends (in an ellipsis) 14 before its list's right edge, as wide as the room it has
+    assert!(first.right() <= card + z.all_width - 14.0 + 1.5, "{first:?} past {}", card + z.all_width - 14.0);
+    assert!(tree.right() <= card + z.width - 14.0 + 1.5, "{tree:?} past {}", card + z.width - 14.0);
+    assert!(tree.left() > card + z.all_width + z.tree_name_x - 2.0 && first.left() > card + z.name_inset - 2.0);
+    assert!(
+        first.width() > 0.8 * (z.all_width - 28.0)
+            && tree.width() > 0.8 * (z.width - z.all_width - 14.0 - z.tree_name_x)
+    );
+}
