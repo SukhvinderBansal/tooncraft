@@ -99,6 +99,25 @@ fn split_audio_clip_cuts_the_piece_and_the_second_part_runs_on() {
     assert!(!e.can_split_sound() && !e.split_sound());
 }
 
+/// A sound row's piece takes no Add Drawing or Split Drawing from the drawing menu (as the frames
+/// bar's Split Audio Clip does it); Split Drawing asked of one cuts it as Split Audio Clip does,
+/// its second part going on into the sound (it played the sound from its start again).
+#[test]
+fn split_drawing_on_a_sound_row_is_split_audio_clip() {
+    use crate::DrawingAction;
+    let mut e = editor();
+    e.go_to_frame(5);
+    assert!(e.import_sound("Song", &level(44_100, 0.5, 1.0), false));
+    e.go_to_frame(10);
+    let menu: Vec<DrawingAction> = e.drawing_menu().concat();
+    assert!(!menu.contains(&DrawingAction::SplitDrawing) && !menu.contains(&DrawingAction::AddDrawing), "{menu:?}");
+    assert!(e.split_drawing());
+    let row = &e.clip().unwrap().layers[0];
+    let spans: Vec<(u32, u32, u32)> =
+        row.drawings.iter().map(|d| (d.start, d.length, d.layers[0].audio.as_ref().unwrap().offset)).collect();
+    assert_eq!(spans, [(5, 5, 0), (10, 19, 5)]);
+}
+
 /// Row `k`'s drawings (or pieces of sound): first frame and length of each.
 fn spans(e: &Editor, k: usize) -> Vec<(u32, u32)> {
     e.clip().unwrap().layers[k].drawings.iter().map(|d| (d.start, d.length)).collect()

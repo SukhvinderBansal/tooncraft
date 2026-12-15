@@ -419,3 +419,34 @@ fn a_long_scene_is_heard_quickly_enough() {
     assert!(whole.as_secs_f64() < 1.0, "{whole:?}");
     assert!(one.as_secs_f64() < 0.005, "{one:?}");
 }
+
+/// GitHub #91: a video put in the scene and split goes on in its second part from where the
+/// first stopped (it played the movie from its start again), its sound with it; at the scene's own
+/// rate and at another; one undo step.
+#[test]
+fn a_video_split_in_the_scene_plays_on_in_its_second_part_with_its_sound() {
+    for (fps, at, want) in [(24.0, 11, 11), (30.0, 13, 16)] {
+        let mut e = editor();
+        let id = e.import_video("v.mov", Vec::new(), movie((64, 48), fps, 2.0, true)).unwrap();
+        let sound = e.project.video_sound(id).unwrap().id;
+        assert!(e.sound_decoded(sound, Pcm::new(44_100, 1, vec![to_i16(0.5); 88_200])));
+        assert_eq!(e.clip().unwrap().layers[0].drawings[0].start, 1);
+        e.go_to_frame(at);
+        let steps = e.history.len();
+        assert!(e.split_drawing());
+        assert_eq!(e.history.len(), steps + 1);
+        let row = &e.clip().unwrap().layers[0];
+        let times: Vec<(u32, u32)> =
+            row.drawings.iter().map(|d| (d.start, d.layers[0].symbol.as_ref().unwrap().time)).collect();
+        // the second part starts at the movie's frame the first had come to: at 30 fps in a 24 fps
+        // scene, 12 frames in is 15 frames of the movie on (frame 16)
+        assert_eq!(times, [(1, 1), (at, want)], "{fps} fps");
+        // the sound: the second piece from that time into the movie's sound
+        let heard = pieces(&e.project, e.clip().unwrap());
+        let second = heard.iter().find(|p| (p.at - f64::from(at - 1) / 24.0).abs() < 1e-9).unwrap();
+        assert!((second.from - f64::from(want - 1) / f64::from(fps)).abs() < 1e-6, "{fps} fps: {}", second.from);
+        // undone: one drawing from the start again
+        assert!(e.undo());
+        assert_eq!(e.clip().unwrap().layers[0].drawings.len(), 1);
+    }
+}

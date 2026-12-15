@@ -1468,7 +1468,8 @@ impl Editor {
         first.push(A::SelectMultiple);
         let mut second = Vec::new();
         let start = clip.layers.get(row).and_then(|r| r.drawings.get(r.drawing_index(id)?)).map(|d| d.start);
-        let standard = clip.layers.get(self.layer).is_some_and(|r| r.holds_drawings());
+        // not on a sound row (its pieces split by the frames bar's Split Audio Clip)
+        let standard = clip.layers.get(self.layer).is_some_and(|r| r.holds_drawings() && !r.sound);
         if standard && start != Some(self.frame) {
             second.extend([A::AddDrawing, A::SplitDrawing]);
         }

@@ -4511,8 +4511,13 @@ impl Editor {
     }
 
     /// The drawing menu's Split Drawing: the drawing on the current frame is cut there, a copy of it
-    /// taking the rest (whatever Settings' split option says).
+    /// taking the rest (whatever Settings' split option says). A symbol in it (a video or a clip put
+    /// in the scene) runs on in the copy from where it was at the cut (see [`Editor::run_on`]). On a
+    /// sound row, Split Audio Clip (its sound going on where the first part stops).
     pub fn split_drawing(&mut self) -> bool {
+        if self.clip().and_then(|c| c.layers.get(self.layer)).is_some_and(|r| r.sound) {
+            return self.split_sound();
+        }
         let split = self.split_drawings;
         self.split_drawings = true;
         let done = self.step(Step::DrawingSplit, |e| {
@@ -4525,11 +4530,33 @@ impl Editor {
                 // the copy takes the rest from the cut: its keys stay on the frames they were on
                 let cut = if e.frame > d.start { e.frame } else { e.frame + 1 };
                 copy.shift_keys(-i64::from(cut - d.start));
+                e.run_on(&d, &mut copy, cut - d.start);
             }
             e.add_on_row(k, copy) && e.clear_secondary_in_step()
         });
         self.split_drawings = split;
         done
+    }
+
+    /// The symbol layers of `copy` (a copy of drawing `d`, taking it on `moved` frames into it)
+    /// made to start at the frame of their clip `d`'s showed there, so a video or a clip cut in two
+    /// plays on across the cut rather than from its Time again (GitHub #91); its sound with it.
+    /// Those with Time keys already do (their keys moved with the rest).
+    fn run_on(
+        &self,
+        d: &tooncraft_engine::project::Drawing,
+        copy: &mut tooncraft_engine::project::Drawing,
+        moved: u32,
+    ) {
+        let Some(rate) = self.clip().map(|c| c.rate()) else { return };
+        for (l, c) in d.layers.iter().zip(copy.layers.iter_mut()) {
+            let (Some(u), Some(own)) = (l.symbol.as_ref(), c.symbol.as_mut()) else { continue };
+            if l.keyframes.channel(tooncraft_engine::symbol::TIME).is_some() {
+                continue;
+            }
+            let Some(s) = self.project.symbol(u.clip) else { continue };
+            own.time = u.frame_at(&l.keyframes, i64::from(moved), rate, s.clip.rate(), s.clip.length()).max(1);
+        }
     }
 
     /// Whether the chosen row, or the chosen layer of its drawing, is a group.
