@@ -311,6 +311,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * A pen's side buttons as [source] tells now, [held] (any) or not: a press does what Settings ›
+     * Gestures › Pen Button says (the core's), the colour picker shown when it says so.
+     */
+    fun penButtons(source: io.github.artcraftandroid.tooncraft.core.PenButtonSource, held: Boolean) {
+        when (session.penButtons(source, held)) {
+            io.github.artcraftandroid.tooncraft.core.PenButtonOutcome.SHOW_COLOUR_PICKER -> panelKey(io.github.artcraftandroid.tooncraft.core.Shortcut.ColourPicker)
+            io.github.artcraftandroid.tooncraft.core.PenButtonOutcome.TOOL_CHANGED -> changed()
+            io.github.artcraftandroid.tooncraft.core.PenButtonOutcome.NOTHING -> {}
+        }
+    }
+
+    /**
      * The notice over the canvas (the core's, each taken once: an open area the fill tool found,
      * the step an undo took back, a plugin's), and a count telling one from the next of the same
      * words. Taken at every change, whatever made it, the plugins' wakes included: a notice a

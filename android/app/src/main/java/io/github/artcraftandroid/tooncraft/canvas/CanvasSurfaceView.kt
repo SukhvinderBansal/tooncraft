@@ -16,14 +16,13 @@ import android.view.inputmethod.InputMethodManager
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.input.motionprediction.MotionEventPredictor
 import io.github.artcraftandroid.tooncraft.core.LogLevel
-import io.github.artcraftandroid.tooncraft.core.PenButtonOutcome
+import io.github.artcraftandroid.tooncraft.core.PenButtonSource
 import io.github.artcraftandroid.tooncraft.core.Phase
 import io.github.artcraftandroid.tooncraft.core.PointerAt
 import io.github.artcraftandroid.tooncraft.core.PointerKind
 import io.github.artcraftandroid.tooncraft.core.PointerSample
 import io.github.artcraftandroid.tooncraft.core.PredictedPoint
 import io.github.artcraftandroid.tooncraft.core.SessionException
-import io.github.artcraftandroid.tooncraft.core.Shortcut
 import io.github.artcraftandroid.tooncraft.core.TextInputState
 import io.github.artcraftandroid.tooncraft.core.TextMenuItem
 import io.github.artcraftandroid.tooncraft.core.logLine
@@ -303,20 +302,28 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     }
 
     /**
-     * The pen's side button pressed, hovering or touching (it stands in for a double tap on the pen):
-     * what the core says Settings' Pen Button does; the colour picker shown when it says so.
+     * The pen's side buttons, hovering or touching (a press stands in for a double tap on the pen):
+     * the buttons each of a pen's events shows held, its own press and release events among them,
+     * go to the core, which takes a press once however many ways it is told (a press while the pen
+     * touches, or on a pen whose system sends no press event, shows only in the buttons held) and
+     * does what Settings' Pen Button says. Whether [e] was the button's own press or release (taken).
      */
     private fun penButton(e: MotionEvent): Boolean {
         tellPenButtons(e)
-        if (e.actionMasked != MotionEvent.ACTION_BUTTON_PRESS) return false
-        if (e.actionButton != MotionEvent.BUTTON_STYLUS_PRIMARY && e.actionButton != MotionEvent.BUTTON_STYLUS_SECONDARY) return false
-        when (vm.session.pressPenButton()) {
-            PenButtonOutcome.SHOW_COLOUR_PICKER -> vm.panelKey(Shortcut.ColourPicker)
-            PenButtonOutcome.TOOL_CHANGED -> vm.changed()
-            PenButtonOutcome.NOTHING -> {}
+        val own = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || e.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
+        val pen = (0 until e.pointerCount).any { e.getToolType(it) == MotionEvent.TOOL_TYPE_STYLUS || e.getToolType(it) == MotionEvent.TOOL_TYPE_ERASER }
+        if (!pen && !own) return false
+        // told when it changes (each move need not cross into the core)
+        val held = penButtonsHeld(e.buttonState, pen)
+        if (held != penHeld) {
+            penHeld = held
+            vm.penButtons(PenButtonSource.POINTER, held)
         }
-        return true
+        return own && penButtonsHeld(e.actionButton, pen)
     }
+
+    /** The pen's side buttons as its events last showed them held. */
+    private var penHeld = false
 
     override fun onGenericMotionEvent(e: MotionEvent): Boolean = penButton(e) || super.onGenericMotionEvent(e)
 

@@ -42,7 +42,34 @@ pub enum PenButtonOutcome {
     ShowColourPicker,
 }
 
+/// How the system tells of a pen's side buttons: as the buttons its pointer's events show held
+/// (hovering or touching; their own press and release events among them), or as keys its device
+/// sends for them (some pens, some systems).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PenButtonSource {
+    Pointer,
+    Key,
+}
+
 impl Editor {
+    /// The pen's buttons, as `source` tells now, held (any of them) or not: a press when none was
+    /// held, as either source told, and one is now, which does what Settings' Pen Button says (see
+    /// [`Editor::press_pen_button`]); else nothing. So a press is one press however many ways the
+    /// system tells of it (its press event, the buttons its next events show held, a key), and is
+    /// heard even where one of them doesn't come (a press while the pen touches, a pen whose
+    /// system never sends the press event). A key pressed again while it shows held (its release
+    /// was lost) is a new press.
+    pub fn pen_buttons(&mut self, source: PenButtonSource, held: bool) -> PenButtonOutcome {
+        let (pointer, key) = self.pen_buttons_held;
+        let was = pointer || key;
+        let again = source == PenButtonSource::Key && held && key && !pointer;
+        self.pen_buttons_held = match source {
+            PenButtonSource::Pointer => (held, key),
+            PenButtonSource::Key => (pointer, held),
+        };
+        if held && (!was || again) { self.press_pen_button() } else { PenButtonOutcome::Nothing }
+    }
+
     /// Settings' Pen Button.
     pub fn set_pen_button(&mut self, action: PenButtonAction) {
         self.pen_button = action;
@@ -114,6 +141,48 @@ mod tests {
         assert_eq!(e.tool(), Tool::Fill);
         // a list place past the end: the first choice
         assert_eq!(PenButtonAction::from_index(9), PenButtonAction::EraserAndBack);
+    }
+
+    /// GitHub #92 (a Galaxy tablet's S Pen button did nothing): a press is heard from whatever the
+    /// system tells of it, the buttons a pen's events show held as much as its press event or a
+    /// key, and is one press however many of those tell of it.
+    #[test]
+    fn a_pen_button_press_is_heard_once_from_whatever_tells_of_it() {
+        use PenButtonSource::{Key, Pointer};
+        let mut e = Editor::new(Project::new("t", 200, 100, 24));
+        // the buttons held in the pen's events (no press event came): pressed once, held on
+        assert_eq!(e.pen_buttons(Pointer, false), PenButtonOutcome::Nothing);
+        assert_eq!(e.pen_buttons(Pointer, true), PenButtonOutcome::ToolChanged);
+        assert_eq!(e.tool(), Tool::Eraser);
+        for _ in 0..3 {
+            assert_eq!(e.pen_buttons(Pointer, true), PenButtonOutcome::Nothing);
+        }
+        assert_eq!(e.tool(), Tool::Eraser);
+        // let go and pressed again: back to the brush
+        assert_eq!(e.pen_buttons(Pointer, false), PenButtonOutcome::Nothing);
+        assert_eq!(e.pen_buttons(Pointer, true), PenButtonOutcome::ToolChanged);
+        assert_eq!(e.tool(), Tool::Brush);
+        assert_eq!(e.pen_buttons(Pointer, false), PenButtonOutcome::Nothing);
+        // told as a key and in the pen's events both, either first: one press
+        assert_eq!(e.pen_buttons(Key, true), PenButtonOutcome::ToolChanged);
+        assert_eq!(e.pen_buttons(Pointer, true), PenButtonOutcome::Nothing);
+        assert_eq!(e.pen_buttons(Key, false), PenButtonOutcome::Nothing);
+        assert_eq!(e.pen_buttons(Pointer, false), PenButtonOutcome::Nothing);
+        assert_eq!(e.tool(), Tool::Eraser);
+        assert_eq!(e.pen_buttons(Pointer, true), PenButtonOutcome::ToolChanged);
+        assert_eq!(e.pen_buttons(Key, true), PenButtonOutcome::Nothing);
+        assert_eq!(e.pen_buttons(Pointer, false), PenButtonOutcome::Nothing);
+        assert_eq!(e.pen_buttons(Key, false), PenButtonOutcome::Nothing);
+        assert_eq!(e.tool(), Tool::Brush);
+        // a key whose release was lost: pressed again, a press
+        assert_eq!(e.pen_buttons(Key, true), PenButtonOutcome::ToolChanged);
+        assert_eq!(e.pen_buttons(Key, true), PenButtonOutcome::ToolChanged);
+        assert_eq!(e.tool(), Tool::Brush);
+        // the setting still rules: nothing set, nothing done
+        e.set_pen_button(PenButtonAction::Nothing);
+        assert_eq!(e.pen_buttons(Key, false), PenButtonOutcome::Nothing);
+        assert_eq!(e.pen_buttons(Pointer, true), PenButtonOutcome::Nothing);
+        assert_eq!(e.tool(), Tool::Brush);
     }
 
     #[test]

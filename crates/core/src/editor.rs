@@ -69,7 +69,7 @@ mod paths;
 mod pegs;
 mod pen_button;
 mod plugin_edit;
-pub use pen_button::{PenButtonAction, PenButtonOutcome};
+pub use pen_button::{PenButtonAction, PenButtonOutcome, PenButtonSource};
 pub mod perspective_effect;
 pub mod pipette;
 mod psd;
@@ -739,6 +739,8 @@ pub struct Editor {
     tool_before: Tool,
     /// Settings' Pen Button: what the pen's side button does.
     pen_button: PenButtonAction,
+    /// The pen's buttons as last heard held: through its pointer's events, and as keys.
+    pen_buttons_held: (bool, bool),
     /// The brushes, and the one each brush tool holds.
     library: BrushLibrary,
     tool_brushes: [ToolBrush; 3],
@@ -1198,6 +1200,7 @@ impl Editor {
             tool_resting: false,
             tool_before: Tool::Brush,
             pen_button: PenButtonAction::EraserAndBack,
+            pen_buttons_held: (false, false),
             library: BrushLibrary::defaults(),
             tool_brushes: DEFAULT_HELD.map(ToolBrush::new),
             editing: None,

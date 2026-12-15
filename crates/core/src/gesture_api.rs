@@ -21,6 +21,12 @@ impl Session {
         self.edit(|e| e.press_pen_button())
     }
 
+    /// The pen's side buttons as `source` tells now, held (any) or not: a press of them (none held
+    /// before, as either source told) does what [`Session::press_pen_button`] does; else nothing.
+    pub fn pen_buttons(&self, source: crate::editor::PenButtonSource, held: bool) -> crate::editor::PenButtonOutcome {
+        self.edit(|e| e.pen_buttons(source, held))
+    }
+
     /// Whether a tablet's pen may come as the mouse (the desktop: some systems hand a pen over as
     /// the mouse): a mouse held still on the canvas then takes the pipette up only as Settings ›
     /// Gestures › Long Press for Pipette (With Pencil) says, not always.

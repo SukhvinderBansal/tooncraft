@@ -20,7 +20,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.artcraftandroid.tooncraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.tooncraft.canvas.LeavingSave
+import io.github.artcraftandroid.tooncraft.canvas.isPenButtonKey
 import io.github.artcraftandroid.tooncraft.core.LogLevel
+import io.github.artcraftandroid.tooncraft.core.PenButtonSource
 import io.github.artcraftandroid.tooncraft.core.Shortcut
 import io.github.artcraftandroid.tooncraft.core.logAppClosed
 import io.github.artcraftandroid.tooncraft.core.logAppInBackground
@@ -75,6 +77,8 @@ class MainActivity : ComponentActivity() {
      */
     override fun onPause() {
         super.onPause()
+        // a pen button's release missed while away isn't waited for
+        vm.penButtons(PenButtonSource.KEY, false)
         clipboard?.removePrimaryClipChangedListener(clipChanged)
         vm.pauseAutosave()
         vm.save()
@@ -127,12 +131,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** A pen's side button sent as a key, let go (see [onKeyDown]). */
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (!isPenButtonKey(keyCode)) return super.onKeyUp(keyCode, event)
+        vm.penButtons(PenButtonSource.KEY, false)
+        return !vm.showingProjects || super.onKeyUp(keyCode, event)
+    }
+
     /**
      * A hardware keyboard's keys go to the core's shortcuts; on the projects screen only the interface
-     * size keys (and the zoom keys, sizing the interface there).
+     * size keys (and the zoom keys, sizing the interface there). A pen's side button sent as a key
+     * presses it as on the canvas.
      */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (vm.exporting) return super.onKeyDown(keyCode, event)
+        // a pen's side button sent as a key (some pens, Android 14 on): as its press on the canvas
+        if (isPenButtonKey(keyCode)) {
+            if (vm.showingProjects) return super.onKeyDown(keyCode, event)
+            if (event.repeatCount == 0) vm.penButtons(PenButtonSource.KEY, true)
+            return true
+        }
         val name = when (keyCode) {
             in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> ('a' + (keyCode - KeyEvent.KEYCODE_A)).toString()
             in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> ('0' + (keyCode - KeyEvent.KEYCODE_0)).toString()
