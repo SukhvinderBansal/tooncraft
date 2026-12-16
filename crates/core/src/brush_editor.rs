@@ -266,6 +266,10 @@ pub fn cards(primary: &BrushSettings, b: &BrushSettings, tab: EditorTab, seconda
             spec.push((None, vec![C(Control::BrushMode, "Brush Mode")]));
             spec.push((None, vec![N(Setting::Spacing, "Spacing"), N(Setting::FallOff, "Fall-Off")]));
             spec.push((
+                Some("Taper"),
+                vec![N(Setting::TaperStart, "Fade In"), N(Setting::TaperEnd, "Fade Out")],
+            ));
+            spec.push((
                 Some("Smoothing"),
                 vec![
                     N(Setting::Smoothing, "Intensity"),
@@ -925,7 +929,7 @@ mod tests {
         let cards = e.cards();
         let heights: Vec<f32> = cards.iter().map(|c| c.height).collect();
         // as measured: 54, 133, 241, 101, 195
-        assert_eq!(heights, [54.0, 133.0, 241.0, 101.0, 195.0]);
+        assert_eq!(heights, [54.0, 133.0, 163.0, 241.0, 101.0, 195.0]);
         assert_eq!(row(&cards, "Brush Mode").kind, RowKind::Choice { value: "Pixel".into() });
         assert_eq!(row(&cards, "Spacing").kind, RowKind::Slider { position: 0.05, text: "10%".into() });
         assert_eq!(row(&cards, "Catch Up When Stroke Ends").kind, RowKind::Toggle { on: true });
