@@ -65,11 +65,11 @@ import kotlinx.coroutines.launch
  * reads them in composition or in a draw is drawn again when the theme changes; the interface font.
  */
 object Look {
-    var theme: Theme by mutableStateOf(themeFor(false))
+    var theme: Theme by mutableStateOf(themeFor(false).amoledDark())
         private set
 
     /** The projects screen's, the New Project sheet's and the Library's colours in that theme. */
-    var projects: ProjectsColours by mutableStateOf(projectsColoursFor(false))
+    var projects: ProjectsColours by mutableStateOf(projectsColoursFor(false).amoledDark())
         private set
 
     val sizes: ChromeSizes = chromeSizes()
@@ -91,8 +91,9 @@ object Look {
         if (now != light || plugin != accent) {
             light = now
             accent = plugin
-            theme = if (plugin != null) io.github.artcraftandroid.tooncraft.core.pluginTheme(now, plugin) else themeFor(now)
-            projects = projectsColoursFor(now)
+            val baseTheme = if (plugin != null) io.github.artcraftandroid.tooncraft.core.pluginTheme(now, plugin) else themeFor(now)
+            theme = if (!now) baseTheme.amoledDark(keepAccent = plugin != null) else baseTheme
+            projects = if (!now) projectsColoursFor(now).amoledDark() else projectsColoursFor(now)
         }
     }
 
@@ -341,3 +342,112 @@ fun Label(text: String, size: Float, colour: Color, semibold: Boolean = false, o
 fun SegmentLabel(text: String, colour: Color) {
     Text(text, color = colour, fontSize = units(Look.sizes.segmentLabel), fontFamily = Look.family, fontWeight = FontWeight.Medium, maxLines = 1)
 }
+
+/** Pure AMOLED dark palette (#050507 / #0D0D10) with Procreate-style electric blue (#0A84FF) accents. */
+private fun Theme.amoledDark(keepAccent: Boolean = false): Theme = copy(
+    background0 = 0x050507u,
+    background1 = 0x0A0A0Du,
+    background2 = 0x0D0D10u,
+    background3 = 0x121217u,
+    background4 = 0x18181Fu,
+    foreground = 0xF5F5F7u,
+    selectedForeground = 0xFFFFFFu,
+    icon = 0xC4C6CEu,
+    selectedIcon = 0xFFFFFFu,
+    highlight = if (keepAccent) highlight else 0x0A84FFu,
+    loopHighlight = if (keepAccent) loopHighlight else 0x0A84FFu,
+    accent1 = if (keepAccent) accent1 else 0x0A84FFu,
+    accent2 = if (keepAccent) accent2 else 0x0066CCu,
+    accent3 = if (keepAccent) accent3 else 0x142A47u,
+    rowSelected = if (keepAccent) rowSelected else 0x152840u,
+    row = 0x15151Bu,
+    rowSecondary = 0x111E2Eu,
+    popoverBorder = 0x2A2A36u,
+    separator = 0x24242Fu,
+    menuLabel = 0xEAEAEFu,
+    sliderFill = if (keepAccent) sliderFill else 0x0A84FFu,
+    sliderTrack = 0x2E2E3Au,
+    cellHold = 0x353540u,
+    panelTitle = 0xFFFFFFu,
+    badge = 0x262632u,
+    retime = 0x121217u,
+    keyStrip = 0x0A0A0Du,
+    keyLabel = 0xD8DAE2u,
+    key = 0xFFFFFFu,
+    keyPicked = if (keepAccent) keyPicked else 0x0A84FFu,
+    text = 0xFFFFFFu,
+    card = 0x15151Cu,
+    cardTitle = 0xC8CAD2u,
+    label = 0xC4C6CEu,
+    cardGlyph = 0xEFEFF4u,
+    cardTrack = 0x2E2E3Au,
+    thumb = 0xFFFFFFu,
+    toggleOff = 0x2E2E3Au,
+    field = 0x1A1A22u,
+    fieldBorder = 0x2E2E3Au,
+    segmentTrack = 0x1B1B24u,
+    segmentSelected = if (keepAccent) segmentSelected else 0x0A84FFu,
+    segmentDivider = 0x2B2B36u,
+    effectRow = 0x16161Eu,
+    effectDisc = 0x242430u,
+    settingsCard = 0x15151Cu,
+    settingsLabel = 0xD2D4DCu,
+    value = 0xA8AAB4u,
+    settingsTrack = 0x2E2E3Au,
+    settingsSeparator = 0x24242Fu,
+    chosen = if (keepAccent) chosen else 0x0A84FFu,
+    chosenText = 0xFFFFFFu,
+    chosenName = 0xFFFFFFu,
+    tabText = 0x8E909Cu,
+    railLabel = 0x8E909Cu,
+    button = 0x22222Cu,
+    buttonPressed = 0x1A1A22u,
+    buttonText = 0xF5F5F7u,
+    editorButton = 0x22222Cu,
+    quietButton = 0x1A1A22u,
+    search = 0x1B1B24u,
+    boxEdge = 0x2E2E3Au,
+    outline = 0x343442u,
+    swatchRing = 0x3A3A48u,
+    progressTrack = 0x2A2A36u,
+    pad = 0x08080Bu,
+    graphEdge = 0x2E2E3Cu,
+    graphGrid = 0x1E1E28u,
+    graphMiddle = 0x262634u,
+    curve = if (keepAccent) curve else 0x0A84FFu,
+    curvePoint = 0xFFFFFFu,
+    curveReset = if (keepAccent) curveReset else 0x0066CCu,
+    cameraCell = 0x1C1C24u,
+    cameraGlyph = 0x4C4E5Cu,
+    soundCell = 0x0F1F33u,
+    soundWave = if (keepAccent) soundWave else 0x0A84FFu,
+    hierarchyRow = 0x16161Eu,
+    hierarchyTreeGround = 0x0D0D10u,
+)
+
+private fun ProjectsColours.amoledDark(): ProjectsColours = copy(
+    background = 0x050507u,
+    searchFill = 0x15151Cu,
+    separator = 0x22222Cu,
+    checkFill = 0x0A84FFu,
+    bar = 0x0D0D10u,
+    popoverBorder = 0x2A2A36u,
+    popoverSeparator = 0x22222Cu,
+    helpFill = 0x121217u,
+    helpBorder = 0x2A2A36u,
+    helpRow = 0x18181Fu,
+    helpSeparator = 0x24242Fu,
+    sheet = 0x0D0D10u,
+    fieldBorder = 0x2E2E3Au,
+    sliderFill = 0x0A84FFu,
+    sliderTrack = 0x2E2E3Au,
+    segments = 0x18181Fu,
+    segmentSelected = 0x0A84FFu,
+    chip = 0x18181Fu,
+    cancel = 0x1C1C24u,
+    create = 0x0A84FFu,
+    createText = 0xFFFFFFu,
+    alertFill = 0x121217u,
+    alertEdge = 0x2A2A36u,
+    alertButton = 0x1E1E28u,
+)

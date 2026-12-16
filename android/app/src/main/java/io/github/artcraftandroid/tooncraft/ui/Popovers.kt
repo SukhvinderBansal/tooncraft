@@ -682,21 +682,40 @@ private fun EasingCard(s: Session, vm: CanvasViewModel, view: EasingView, left: 
     var x = left + listW
     if (view.hasGraph) {
         val sq = 212f
-        At(x + 63f, top + 34f, sq, sq) {
+        val graphPad = 28f
+        At(x + 63f - graphPad, top + 34f - graphPad, sq + 2f * graphPad, sq + 2f * graphPad) {
             Canvas(
                 Modifier.fillMaxSize().pointerInput(view.isCustom) {
                     if (!view.isCustom) return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown()
-                        val c = s.easing()?.controls ?: return@awaitEachGesture
-                        fun unit(o: Offset) = Offset(o.x / size.width, 1f - o.y / size.height)
+                        val startEasing = s.easing() ?: return@awaitEachGesture
+                        val c = startEasing.controls
+                        if (c.size != 4) return@awaitEachGesture
+                        val padPx = graphPad * density
+                        val plotW = (size.width - 2f * padPx).coerceAtLeast(1f)
+                        val plotH = (size.height - 2f * padPx).coerceAtLeast(1f)
+                        fun unit(o: Offset) = Offset(
+                            ((o.x - padPx) / plotW).coerceIn(0f, 1f),
+                            1f - ((o.y - padPx) / plotH),
+                        )
                         val p = unit(down.position)
                         val first = (p - Offset(c[0], c[1])).getDistance() <= (p - Offset(c[2], c[3])).getDistance()
+                        down.consume()
                         drag(down.id) {
-                            val q = unit(it.position)
-                            val now = s.easing()?.controls
-                            if (now != null && now.size == 4) {
-                                if (first) s.setEasingControls(q.x, q.y, now[2], now[3], view.overshoot) else s.setEasingControls(now[0], now[1], q.x, q.y, view.overshoot)
+                            val nowView = s.easing() ?: return@drag
+                            val now = nowView.controls
+                            if (now.size == 4) {
+                                val q = unit(it.position)
+                                val lo = if (nowView.overshoot) -0.5f else 0f
+                                val hi = if (nowView.overshoot) 1.5f else 1f
+                                val cx = q.x.coerceIn(0f, 1f)
+                                val cy = q.y.coerceIn(lo, hi)
+                                if (first) {
+                                    s.setEasingControls(cx, cy, now[2], now[3], nowView.overshoot)
+                                } else {
+                                    s.setEasingControls(now[0], now[1], cx, cy, nowView.overshoot)
+                                }
                                 vm.changed()
                             }
                             it.consume()
@@ -705,22 +724,26 @@ private fun EasingCard(s: Session, vm: CanvasViewModel, view: EasingView, left: 
                 },
             ) {
                 val u = density
+                val padPx = graphPad * u
+                val plotW = size.width - 2f * padPx
+                val plotH = size.height - 2f * padPx
                 for (k in 1..3) {
-                    val g = size.width * k / 4f
-                    drawLine(rgb(t.graphGrid), Offset(g, 0f), Offset(g, size.height), u)
-                    drawLine(rgb(t.graphGrid), Offset(0f, g), Offset(size.width, g), u)
+                    val gx = padPx + plotW * k / 4f
+                    val gy = padPx + plotH * k / 4f
+                    drawLine(rgb(t.graphGrid), Offset(gx, padPx), Offset(gx, padPx + plotH), u)
+                    drawLine(rgb(t.graphGrid), Offset(padPx, gy), Offset(padPx + plotW, gy), u)
                 }
-                drawRect(rgb(t.outline), style = Stroke(u))
-                fun at(tx: Float, v: Float) = Offset(size.width * tx, size.height * (1f - v))
+                drawRect(rgb(t.outline), topLeft = Offset(padPx, padPx), size = Size(plotW, plotH), style = Stroke(u))
+                fun at(tx: Float, v: Float) = Offset(padPx + plotW * tx, padPx + plotH * (1f - v))
                 val n = (view.curve.size - 1).coerceAtLeast(1)
                 val path = Path()
                 view.curve.forEachIndexed { i, v ->
                     val o = at(i.toFloat() / n, v)
                     if (i == 0) path.moveTo(o.x, o.y) else path.lineTo(o.x, o.y)
                 }
-                drawPath(path, rgb(t.curve), style = Stroke(u))
+                drawPath(path, rgb(t.curve), style = Stroke(2.2f * u))
                 for (end in listOf(at(0f, 0f), at(1f, 1f))) {
-                    val d = 4 * u
+                    val d = 4.5f * u
                     val diamond = Path().apply {
                         moveTo(end.x, end.y - d)
                         lineTo(end.x + d, end.y)
@@ -733,8 +756,9 @@ private fun EasingCard(s: Session, vm: CanvasViewModel, view: EasingView, left: 
                 if (view.isCustom && view.controls.size == 4) {
                     val c = view.controls
                     for ((from, knob) in listOf(at(0f, 0f) to at(c[0], c[1]), at(1f, 1f) to at(c[2], c[3]))) {
-                        drawLine(rgb(t.secondaryLabel), from, knob, u)
-                        drawCircle(rgb(t.curve), radius = 6 * u, center = knob, style = Stroke(2 * u))
+                        drawLine(rgb(t.secondaryLabel), from, knob, 1.5f * u)
+                        drawCircle(rgb(t.accent1), radius = 7.5f * u, center = knob)
+                        drawCircle(Color.White, radius = 7.5f * u, center = knob, style = Stroke(2f * u))
                     }
                 }
             }
@@ -794,17 +818,17 @@ private fun EasingCard(s: Session, vm: CanvasViewModel, view: EasingView, left: 
     // the custom curve's Allow Overshoot first
     if (view.isCustom) {
         At(cardLeft, y - 6f, cw, switchRow) {
-            Box(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-                Box(Modifier.align(Alignment.CenterStart)) { Label("Allow Overshoot", 16f, rgb(t.foreground)) }
+            Box(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
+                Box(Modifier.align(Alignment.CenterStart)) { Label("Allow Overshoot", 13.5f, rgb(t.foreground)) }
                 Box(
-                    Modifier.align(Alignment.CenterEnd).size(51.dp, 31.dp)
-                        .background(rgb(if (view.overshoot) t.accent1 else t.toggleOff), RoundedCornerShape(15.5.dp))
+                    Modifier.align(Alignment.CenterEnd).size(44.dp, 26.dp)
+                        .background(rgb(if (view.overshoot) t.accent1 else t.toggleOff), RoundedCornerShape(13.dp))
                         .clickable {
                             s.setEasingOvershoot(!view.overshoot)
                             vm.changed()
                         },
                     contentAlignment = if (view.overshoot) Alignment.CenterEnd else Alignment.CenterStart,
-                ) { Box(Modifier.padding(2.dp).size(27.dp).background(Color.White, RoundedCornerShape(13.5.dp))) }
+                ) { Box(Modifier.padding(2.dp).size(22.dp).background(Color.White, RoundedCornerShape(11.dp))) }
             }
         }
         y += switchRow

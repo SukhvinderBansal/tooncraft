@@ -17,7 +17,17 @@ import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -105,6 +115,12 @@ import io.github.artcraftandroid.tooncraft.core.tools
 /** The popovers the bars open. */
 enum class Popover { MENU, FPS, ONION, LOOP, COLOUR, ROW_MENU, KEY_ROW_MENU, KEY_MENU, ADD_ROW_MENU, DRAWING_MENU, SCENES, BRUSHES, EASING, SCALING_MODES, RESIZING_FILTERS, SELECTION_MODES, SELECTION_MORE, SOFT_EDGE, ADD_SHAPE, PATH_MODES, LIQUIFY, HIERARCHY, CELL_MENU, CURSOR_MENU, MARKER_INFO, EFFECT_MENU, TIMELINE_HEIGHT }
 
+private val GlassSurface = Color(0xEB0D0D10)
+private val GlassSurfaceElevated = Color(0xF514141A)
+private val GlassPillActive = Color(0xFF0A84FF)
+private val GlassBorder = Color(0x24FFFFFF)
+private val AccentBlue = Color(0xFF0A84FF)
+
 /**
  * Keeps touches on the bars, panels, cards and sheets from reaching what is under them (the canvas,
  * the timeline): being there is enough, as only the topmost of overlapping siblings gets a touch.
@@ -134,66 +150,57 @@ fun EditorScreen(vm: CanvasViewModel) {
     val version = vm.version
     val tl = remember(version) { s.timeline() }
     val tools = remember(version) { s.toolState() }
-    var labels by remember { mutableStateOf(false) }
     var fullscreen by vm::fullscreen
+    var timelineHidden by remember { mutableStateOf(false) }
     var layersOpen by remember { mutableStateOf(false) }
     var propertiesOpen by remember { mutableStateOf(false) }
     var propertiesTab by remember { mutableIntStateOf(0) }
-    // the Edit Guides page (opened by the menu or its key) shows in the Properties column
     LaunchedEffect(vm.version) { if (s.editingGuides()) propertiesOpen = true }
-    // so does the crop tool's (taken up from Settings › Info's Crop)
     LaunchedEffect(vm.version) { if (s.cropping()) propertiesOpen = true }
-    // a scene opened from the scenes popover: the editor comes up afresh, the panels closed (the
-    // core collapses the timeline)
     var openings by remember { mutableStateOf(tl.sceneOpenings) }
     if (tl.sceneOpenings != openings) {
         openings = tl.sceneOpenings
         layersOpen = false
         propertiesOpen = false
+        timelineHidden = false
     }
     var popover by remember { mutableStateOf<Popover?>(null) }
-    // the top bar's Size or Strength slider's preview while open
+    LaunchedEffect(timelineHidden) {
+        if (timelineHidden && (popover == Popover.HIERARCHY || popover == Popover.TIMELINE_HEIGHT)) {
+            popover = null
+        }
+    }
     var sliderPreview by remember { mutableStateOf<SliderPreviewAt?>(null) }
-    // the Add Audio alert (Add Layer › Audio)
     var addAudio by remember { mutableStateOf(false) }
     var addMedia by remember { mutableStateOf<io.github.artcraftandroid.tooncraft.core.RowAddItem?>(null) }
     var anchor by remember { mutableStateOf(Offset.Zero) }
     var menuRow by remember { mutableStateOf(0) }
-    // the timeline's hierarchy button's top middle, where the Transform Hierarchy popover points
     var hierarchyButton by remember { mutableStateOf(Offset.Zero) }
     var renamingRow by remember { mutableStateOf<Pair<Int, String>?>(null) }
-    // the frame markers' popovers: the marker whose info is open and where it points (it stays
-    // there), one Set Marker just made (waiting to be laid out, and whether it is the scene's first),
-    // the info to open again once the colour picker from its swatch closes
     var markerIndex by remember { mutableStateOf<UInt?>(null) }
     var markerAnchor by remember { mutableStateOf(Offset.Zero) }
     var pendingInfo by remember { mutableStateOf<Pair<UInt, Boolean>?>(null) }
     var markerBack by remember { mutableStateOf<UInt?>(null) }
-    // the Effects card's menu: the row's or the drawing layer's effects, from the header or a row
     var effectMenu by remember { mutableStateOf<Pair<Boolean, Boolean>?>(null) }
     val t = Look.theme
     val z = Look.sizes
-    // the system's Back: an open popover closes, else the editor goes back to the projects (the
-    // project saved) rather than leaving the app (the sheets over the editor take it first)
+
     BackHandler {
         s.noteBack("Back")
         if (popover != null) popover = null else if (s.colourPanelFloating()) s.closeColourPanel() else vm.toProjects()
         vm.changed()
     }
 
-    // the colour picker floating as a panel (dragged off its button): shown whatever else is open
     val colourFloating = remember(version) { s.colourPanelFloating() }
     val colourShown = popover == Popover.COLOUR || colourFloating
     LaunchedEffect(colourFloating, popover) {
         if (colourFloating && popover == Popover.COLOUR) popover = null
     }
-    // closing the colour picker adds the colour it ends on to the recent ones
     var colourWasOpen by remember { mutableStateOf(false) }
     LaunchedEffect(colourShown) {
         if (colourWasOpen && !colourShown) {
             s.colourPickerClosed()
             vm.changed()
-            // opened from a marker's info: back to it
             val back = markerBack
             markerBack = null
             if (back != null && popover == null) {
@@ -204,10 +211,8 @@ fun EditorScreen(vm: CanvasViewModel) {
         colourWasOpen = colourShown
     }
 
-    // the Help card (the menu's Help), as the projects screen shows it
     var helpOpen by remember { mutableStateOf(false) }
 
-    // what shows open, told to the log (the core tells what changed); nothing once the editor goes
     LaunchedEffect(popover, layersOpen, propertiesOpen, helpOpen, vm.settingsTab, vm.exporting, vm.clipLibrary, vm.helpPage, vm.helpAsking, vm.saveTrouble, vm.canvasTrouble, fullscreen) {
         s.interfaceShown(listOfNotNull(
             popover?.name,
@@ -229,8 +234,6 @@ fun EditorScreen(vm: CanvasViewModel) {
         vm.lookForCanvasTrouble()
     }
 
-    // a Liquify stroke goes on while the pen rests, and the canvas glides after a two-finger
-    // gesture: the frames step them
     val liquifying = remember(version) { s.wantsFrames() }
     LaunchedEffect(liquifying) {
         while (liquifying) {
@@ -243,7 +246,6 @@ fun EditorScreen(vm: CanvasViewModel) {
         }
     }
 
-    // playback steps on every frame the display shows
     LaunchedEffect(tl.playing) {
         while (tl.playing) {
             withFrameNanos { }
@@ -255,8 +257,6 @@ fun EditorScreen(vm: CanvasViewModel) {
         }
     }
 
-    // files dragged in from another app: taken in as the Library's Import from Files takes the
-    // files picked
     val context = LocalContext.current
     val drops = remember(vm) {
         object : DragAndDropTarget {
@@ -272,12 +272,8 @@ fun EditorScreen(vm: CanvasViewModel) {
         }
     }
 
-    // a press outside a field whose typing is kept (an effect's or the Transform card's) ends it
     val typing = LocalTypingWatch.current
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
-    // the editor moves up while a field it holds is typed into and the keyboard would cover it (a
-    // row's name: GitHub #94), the field's bottom kept just above the keyboard; back down as typing
-    // ends (the core's rule and time)
     val units = LocalDensity.current
     val keyboardTop = androidx.compose.ui.platform.LocalView.current.rootView.height - keyboardComing(units)
     val fieldBottom = typing?.fieldBottom
@@ -293,7 +289,7 @@ fun EditorScreen(vm: CanvasViewModel) {
         label = "keyboard lift",
     )
     BoxWithConstraints(
-        Modifier.fillMaxSize().background(rgb(t.background0))
+        Modifier.fillMaxSize().background(Color(0xFF050507))
             .dragAndDropTarget(shouldStartDragAndDrop = { true }, target = drops)
             .then(if (typing != null) Modifier.endsTypingOnPressOutside(typing, focusManager) else Modifier)
             .offset {
@@ -305,74 +301,68 @@ fun EditorScreen(vm: CanvasViewModel) {
         val w = maxWidth.value
         val h = maxHeight.value
         val density = LocalDensity.current.density
-        // a split or floating window too small for the editor holds it in fullscreen (the core's rule)
         val activity = androidx.activity.compose.LocalActivity.current
         val forced = forcedFullscreen(w, h, activity?.isInMultiWindowMode == true)
         val full = fullscreen || forced
         var tooSmall by remember { mutableStateOf(false) }
+
+        val topPillMargin = 8f
+        val topPillHeight = 46f
+        val topClearance = if (full) 0f else (topPillMargin + topPillHeight + 4f)
+
         val keyRows = remember(version, tl.keyframeMode) { if (tl.keyframeMode) s.keyLines().toInt() else 0 }
-        // dragged by its header, as tall as the clip keeps it (within the editor's room)
         val timelineH = if (full) 0f else timelineHeightDragged((tl.rows.size + 1).toUInt(), keyRows.toUInt(), tl.markers.isNotEmpty(), tl.expanded, tl.draggedHeight, h)
-        val bar = if (full) 0f else z.topBar
-        val side = if (full) 0f else z.sideBar
+        val effectiveTimelineH = if (full || timelineHidden) 0f else timelineH
+
+        // Full-bleed edge-to-edge canvas underneath translucent glass docks
         SideEffect {
-            // a new size or bars refit the canvas: what is drawn over it follows
             val before = s.viewMap()
-            s.setViewport(w * density, h * density, density, side * density, bar * density, side * density, timelineH * density)
+            s.setViewport(w * density, h * density, density, 0f, topClearance * density, 0f, effectiveTimelineH * density)
             if (s.viewMap() != before) vm.changed()
         }
-        // the keyboard over the text being typed into: the canvas moves up to keep it in sight
         val keyboard = androidx.compose.foundation.layout.WindowInsets.ime.getBottom(LocalDensity.current)
         SideEffect {
             val before = s.viewMap()
             s.setKeyboardCover(keyboard.toFloat())
             if (s.viewMap() != before) vm.changed()
         }
-        // the side bars scroll when they don't fit between the top bar and the timeline
-        val barH = (h - bar - timelineH).coerceAtLeast(0f)
-        var toolScroll by remember { mutableFloatStateOf(0f) }
-        var otherScroll by remember { mutableFloatStateOf(0f) }
 
         val canvasView = remember { mutableStateOf<CanvasSurfaceView?>(null) }
         AndroidView(factory = { CanvasSurfaceView(it, vm).also { v -> canvasView.value = v } }, modifier = Modifier.fillMaxSize())
-        // the keyboard follows the text being edited (shown, told of changes, gone with the editing)
         LaunchedEffect(version) { canvasView.value?.inputChanged() }
-        // the camera's outline (and its darkened outside), then the transform tool's gizmo over the
-        // canvas, under the bars
+
         CameraOverlayView(s, vm)
-        // the drawing guide, the ruler and their handles
         GuideOverlayView(s, vm)
-        TransformGizmoOverlay(s, vm, bar, side, w - 2 * side)
-        // the outline of the area the selection tool is drawing
+        TransformGizmoOverlay(s, vm, topClearance, 0f, w)
         SelectionOutlineOverlay(s, vm)
         FillFlashOverlay(s, vm)
-        // the path tool's points over the selected path layer
         PathGizmoOverlay(s, vm)
-        // the bone tool's bones over the rig's layer
         BoneGizmoOverlay(s, vm)
-        // the mesh tool's mesh over its layer
         MeshGizmoOverlay(s, vm)
         ShapeHandlesOverlay(s, vm)
         CropGizmoOverlay(s, vm)
-        // the text tool's box over the text being edited
         TextGizmoOverlay(s, vm)
-        // the pipette's loupe while the pipette is in hand
         PipetteLoupeOverlay(s, vm)
-        // the page flip's number wheel while three fingers flip through the frames
         PageFlipWheelOverlay(s, vm)
-        // the name of a tool just picked from the bar
         ToolBannerOverlay(s, vm)
-        // the brush's outline while drawing or while a pen hovers
         BrushCursorOverlay(s, vm)
-        // the speaker, fullscreen too (with the bars hidden the sound plays on)
         SoundSpeaker(s, version)
 
         if (full) {
-            At(w - z.fullscreen - z.fullscreenInset, z.fullscreenInset, z.fullscreen, z.fullscreen) {
-                Canvas(
-                    Modifier.fillMaxSize().background(rgb(t.background4).copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+            At(w - z.fullscreen - 12f, 12f, z.fullscreen, z.fullscreen) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .shadow(6.dp, CircleShape)
+                        .background(GlassSurface, CircleShape)
+                        .border(1.dp, GlassBorder, CircleShape)
                         .clickable { if (forced) tooSmall = true else fullscreen = false },
-                ) { drawIcon(Icon.FULLSCREEN, rgb(t.foreground).copy(alpha = 0.5f), Color.Transparent) }
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(Modifier.size(20.dp)) {
+                        drawIcon(Icon.FULLSCREEN, Color.White.copy(alpha = 0.85f), Color.Transparent)
+                    }
+                }
             }
             if (tooSmall && forced) {
                 val a = forcedFullscreenAlert()
@@ -380,47 +370,257 @@ fun EditorScreen(vm: CanvasViewModel) {
             }
             return@BoxWithConstraints
         }
-        // the bars
-        Box(Modifier.offset(0.dp, 0.dp).size(w.dp, z.topBar.dp).background(rgb(t.background2)).blockTouches())
-        Box(Modifier.offset(0.dp, z.topBar.dp).size(side.dp, (h - z.topBar - timelineH).dp).background(rgb(t.background2)).blockTouches())
-        Box(Modifier.offset((w - side).dp, z.topBar.dp).size(side.dp, (h - z.topBar - timelineH).dp).background(rgb(t.background2)).blockTouches())
 
-        TopBar(s, vm, w, tools, labels, onLabels = { labels = !labels }, onMenu = { popover = if (popover == Popover.MENU) null else Popover.MENU }, onFullscreen = {
-            fullscreen = true
-            popover = null
-        }, onFillMore = {
-            popover = null
-            vm.openSettings(toFill = true)
-        }, onScalingModes = { x, y ->
-            popover = if (popover == Popover.SCALING_MODES) null else Popover.SCALING_MODES
-            anchor = Offset(x, y)
-        }, onResizingFilters = { x, y ->
-            popover = if (popover == Popover.RESIZING_FILTERS) null else Popover.RESIZING_FILTERS
-            anchor = Offset(x, y)
-        }, onSelectionModes = { x, y ->
-            popover = if (popover == Popover.SELECTION_MODES) null else Popover.SELECTION_MODES
-            anchor = Offset(x, y)
-        }, onSelectionMore = { x, y ->
-            popover = if (popover == Popover.SELECTION_MORE) null else Popover.SELECTION_MORE
-            anchor = Offset(x, y)
-        }, onPathModes = { x, y ->
-            popover = if (popover == Popover.PATH_MODES) null else Popover.PATH_MODES
-            anchor = Offset(x, y)
-        }, onSliderPress = { strength, left, bottom, width ->
-            val opened = sliderPreviewPressed(s, strength, left, bottom, width)
-            if (opened != null) {
-                popover = null
-                sliderPreview = opened
+        val leftHanded = remember(version) { s.appearance().leftHanded }
+        val dockEdgeInset = 10f
+        val leftDockW = 52f
+        val rightDockW = 48f
+        val toolsDockX = if (leftHanded) (w - dockEdgeInset - leftDockW) else dockEdgeInset
+        val rightDockX = if (leftHanded) dockEdgeInset else (w - dockEdgeInset - rightDockW)
+        val dockTop = topClearance + 6f
+        val availableDockH = (h - dockTop - effectiveTimelineH - 10f).coerceAtLeast(80f)
+
+        // =====================================================================
+        // 1. TOP FLOATING PILL HEADER ("Timeline | Draw & Paint" + Undo/Redo)
+        // =====================================================================
+        val topPillW = (w - 16f).coerceAtLeast(100f)
+        At(8f, topPillMargin, topPillW, topPillHeight) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .shadow(10.dp, RoundedCornerShape(20.dp))
+                    .background(GlassSurface, RoundedCornerShape(20.dp))
+                    .border(1.dp, GlassBorder, RoundedCornerShape(20.dp))
+                    .blockTouches()
+                    .padding(horizontal = 6.dp),
+            ) {
+                Row(
+                    Modifier.align(Alignment.CenterStart),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .clickable { popover = if (popover == Popover.MENU) null else Popover.MENU },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.size(20.dp)) {
+                            drawIcon(Icon.BURGER, Color.White.copy(alpha = 0.9f), Color.Transparent)
+                        }
+                    }
+                    if (w > 460f) {
+                        Label("ToonCraft", 13f, Color.White.copy(alpha = 0.9f), semibold = true)
+                    }
+                }
+
+                // Segmented Switch: Timeline | Draw & Paint
+                Row(
+                    Modifier
+                        .align(Alignment.Center)
+                        .background(Color(0xFF050507), RoundedCornerShape(16.dp))
+                        .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(16.dp))
+                        .padding(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    val timelineActive = !timelineHidden
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(if (timelineActive) GlassPillActive else Color.Transparent)
+                            .clickable {
+                                timelineHidden = false
+                                vm.changed()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Label(
+                            "Timeline",
+                            11.5f,
+                            if (timelineActive) Color.White else Color.White.copy(alpha = 0.55f),
+                            semibold = timelineActive,
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(if (!timelineActive) GlassPillActive else Color.Transparent)
+                            .clickable {
+                                timelineHidden = true
+                                vm.changed()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Label(
+                            "Draw & Paint",
+                            11.5f,
+                            if (!timelineActive) Color.White else Color.White.copy(alpha = 0.55f),
+                            semibold = !timelineActive,
+                        )
+                    }
+                }
+
+                // Right: Undo, Redo & Fullscreen
+                Row(
+                    Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = tools.canUndo) {
+                                s.undo()
+                                vm.changed()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.size(18.dp)) {
+                            drawIcon(
+                                Icon.UNDO,
+                                Color.White.copy(alpha = if (tools.canUndo) 0.92f else 0.28f),
+                                Color.Transparent,
+                            )
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = tools.canRedo) {
+                                s.redo()
+                                vm.changed()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.size(18.dp)) {
+                            drawIcon(
+                                Icon.REDO,
+                                Color.White.copy(alpha = if (tools.canRedo) 0.92f else 0.28f),
+                                Color.Transparent,
+                            )
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                fullscreen = true
+                                popover = null
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.size(17.dp)) {
+                            drawIcon(Icon.FULLSCREEN, Color.White.copy(alpha = 0.75f), Color.Transparent)
+                        }
+                    }
+                }
             }
-        }, onSliderLift = { strength, lift -> sliderPreview = sliderPreviewLifted(sliderPreview, strength, lift) })
-        // left-handed, the tool bar goes right and the other bar and the panel left
-        val sides = remember(version, w) { editorSides(w, s.appearance().leftHanded) }
-        // the keys for the panels, the colour picker and the menu on top
+        }
+
+        // Contextual sub-bar when Transform / Selection / Path / Liquify / Edit Shape is active
+        val liquifyButton = remember(vm.version) { s.liquifyButton() }
+        val liquifyShown = !tools.resting && tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.SMUDGE && liquifyButton.shown
+        val editShape = remember(vm.version) { s.editShapeButton() }
+        val editShapeShown = !tools.resting && editShape.shown &&
+            (tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.BRUSH || tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.ERASER)
+        val hasContextualSubBar = !tools.resting && (
+            tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.POINTER ||
+                tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.SELECTION ||
+                tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.PATH ||
+                tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.FILL ||
+                liquifyShown ||
+                editShapeShown
+            )
+
+        if (hasContextualSubBar) {
+            val subY = topPillMargin + topPillHeight + 6f
+            val subW = (w - 140f).coerceIn(180f, 360f)
+            val subX = (w - subW) / 2f
+            Box(
+                Modifier
+                    .offset(subX.dp, subY.dp)
+                    .size(subW.dp, 40.dp)
+                    .shadow(8.dp, RoundedCornerShape(16.dp))
+                    .background(GlassSurfaceElevated, RoundedCornerShape(16.dp))
+                    .border(1.dp, GlassBorder, RoundedCornerShape(16.dp))
+                    .blockTouches(),
+            )
+            when {
+                tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.POINTER -> {
+                    Box(Modifier.offset(0.dp, (subY - 4f).dp)) {
+                        TransformOptions(s, vm, w, { x, y ->
+                            popover = if (popover == Popover.SCALING_MODES) null else Popover.SCALING_MODES
+                            anchor = Offset(x, y + subY)
+                        }, { x, y ->
+                            popover = if (popover == Popover.RESIZING_FILTERS) null else Popover.RESIZING_FILTERS
+                            anchor = Offset(x, y + subY)
+                        })
+                    }
+                }
+                tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.SELECTION -> {
+                    Box(Modifier.offset(0.dp, (subY - 4f).dp)) {
+                        SelectionOptions(s, vm, w, { x, y ->
+                            popover = if (popover == Popover.SELECTION_MODES) null else Popover.SELECTION_MODES
+                            anchor = Offset(x, y + subY)
+                        }, { x, y ->
+                            popover = if (popover == Popover.SELECTION_MORE) null else Popover.SELECTION_MORE
+                            anchor = Offset(x, y + subY)
+                        })
+                    }
+                }
+                tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.PATH -> {
+                    Box(Modifier.offset(0.dp, (subY - 4f).dp)) {
+                        PathOptions(s, vm, w) { x, y ->
+                            popover = if (popover == Popover.PATH_MODES) null else Popover.PATH_MODES
+                            anchor = Offset(x, y + subY)
+                        }
+                    }
+                }
+                tools.tool == io.github.artcraftandroid.tooncraft.core.Tool.FILL -> {
+                    At(subX + 12f, subY, subW - 60f, 40f) {
+                        BarSlider(tools.threshold, Modifier.fillMaxSize()) {
+                            s.setFillThreshold(it)
+                            vm.changed()
+                        }
+                    }
+                    At(subX + subW - 44f, subY, 36f, 40f) {
+                        Canvas(Modifier.fillMaxSize().clickable {
+                            popover = null
+                            vm.openSettings(toFill = true)
+                        }) { drawIcon(Icon.MORE, Color.White) }
+                    }
+                }
+                liquifyShown -> {
+                    At(subX + 8f, subY, subW - 16f, 40f) {
+                        Box(
+                            Modifier.fillMaxSize().clickable {
+                                popover = if (popover == Popover.LIQUIFY) null else Popover.LIQUIFY
+                                anchor = Offset(w / 2f, subY + 40f)
+                            },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Label("Liquify Options", 12f, Color.White, semibold = true)
+                        }
+                    }
+                }
+                editShapeShown -> {
+                    EditShapeButton(s, vm, w, subY)
+                }
+            }
+        }
+
         LaunchedEffect(vm.panelKeys) {
             when (vm.panelShortcut) {
                 Shortcut.ColourPicker -> {
                     popover = Popover.COLOUR
-                    anchor = Offset(sides.otherX + z.sideBar / 2f, z.topBar + z.button / 2f - otherScroll)
+                    anchor = Offset(rightDockX + rightDockW / 2f, dockTop + 24f)
                 }
                 Shortcut.DrawingLayerList -> layersOpen = !layersOpen
                 Shortcut.Properties -> propertiesOpen = !propertiesOpen
@@ -428,76 +628,281 @@ fun EditorScreen(vm: CanvasViewModel) {
                 else -> {}
             }
         }
-        // the tool bar: the bone tools while a rig is selected
-        Box(Modifier.offset(sides.toolsX.dp, 0.dp)) {
+
+        // =====================================================================
+        // 2. LEFT FLOATING CAPSULE DOCK (Tools + Dual Vertical Size & Strength Sliders)
+        // =====================================================================
         val boneBar = remember(version) { s.boneBar() }
-        if (boneBar != null) BoneToolBar(s, vm, boneBar) { popover = null }
-        // and the mesh tools while a mesh is
         val meshBar = remember(version) { s.meshBar() }
-        if (meshBar != null) MeshToolBar(s, vm, meshBar) { popover = null }
-        if (boneBar == null && meshBar == null) {
+        if (boneBar != null || meshBar != null) {
+            Box(Modifier.offset((toolsDockX - 2f).dp, 0.dp)) {
+                if (boneBar != null) BoneToolBar(s, vm, boneBar) { popover = null }
+                if (meshBar != null) MeshToolBar(s, vm, meshBar) { popover = null }
+            }
+        } else {
             val toolList = tools()
-            val content = toolBarContent(toolList.size.toUInt())
-            val ts = scrollWithin(toolScroll, content, barH)
-            Window(0f, z.topBar, z.button, barH, onScroll = { d -> toolScroll = scrollWithin(ts + d, content, barH) }) {
+            val showDualSliders = !tools.resting && tools.tool.hasBrush() && availableDockH >= 230f
+            val slidersSectionH = if (showDualSliders) 126f else 0f
+            val toolBtnSize = 40f
+            val toolGap = 4f
+            val desiredToolsH = toolList.size * (toolBtnSize + toolGap) + 12f
+            val totalLeftDockH = (desiredToolsH + slidersSectionH).coerceAtMost(availableDockH)
+            val toolsAreaH = (totalLeftDockH - slidersSectionH - 12f).coerceAtLeast(44f)
+            val toolsContentH = toolList.size * (toolBtnSize + toolGap)
+            var toolScroll by remember { mutableFloatStateOf(0f) }
+            val ts = scrollWithin(toolScroll, toolsContentH, toolsAreaH)
+
+            Box(
+                Modifier
+                    .offset(toolsDockX.dp, dockTop.dp)
+                    .size(leftDockW.dp, totalLeftDockH.dp)
+                    .shadow(12.dp, RoundedCornerShape(24.dp))
+                    .background(GlassSurface, RoundedCornerShape(24.dp))
+                    .border(1.dp, GlassBorder, RoundedCornerShape(24.dp))
+                    .blockTouches(),
+            )
+
+            Window(toolsDockX + 6f, dockTop + 6f, toolBtnSize, toolsAreaH, onScroll = { d ->
+                toolScroll = scrollWithin(ts + d, toolsContentH, toolsAreaH)
+            }) {
                 toolList.forEachIndexed { i, tool ->
-                    val ty = z.topBar + i * z.button - ts
-                    At(0f, ty, z.button, z.button) {
-                        IconButton(toolIcon(tool), on = tool == tools.tool && !tools.resting, modifier = Modifier.fillMaxSize()) {
-                            // a second tap on a brush tool opens the brush library, on the path tool Add Shape
-                            val again = s.tapTool(tool)
-                            if (again && tool == io.github.artcraftandroid.tooncraft.core.Tool.SMUDGE && s.liquifyActive()) {
-                                // while it liquifies, Liquify's popover in place of the brush library
-                                popover = if (popover == Popover.LIQUIFY) null else Popover.LIQUIFY
-                                anchor = Offset(sides.toolsX + z.button / 2f, ty + z.button / 2f)
-                            } else if (again && tool.hasBrush()) {
-                                if (popover == Popover.BRUSHES) {
-                                    popover = null
-                                } else {
-                                    s.openBrushLibrary()
-                                    popover = Popover.BRUSHES
-                                    anchor = Offset(sides.toolsX + z.button / 2f, ty + z.button / 2f)
-                                }
-                            } else if (again && tool == io.github.artcraftandroid.tooncraft.core.Tool.PATH) {
-                                popover = if (popover == Popover.ADD_SHAPE) null else Popover.ADD_SHAPE
-                                anchor = Offset(sides.toolsX + z.button / 2f, ty + z.button / 2f)
-                            } else if (popover == Popover.BRUSHES || popover == Popover.ADD_SHAPE || popover == Popover.LIQUIFY) {
-                                popover = null
+                    val ty = dockTop + 6f + i * (toolBtnSize + toolGap) - ts
+                    val selected = tool == tools.tool && !tools.resting
+                    At(toolsDockX + 6f, ty, toolBtnSize, toolBtnSize) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(if (selected) GlassPillActive else Color.Transparent)
+                                .then(
+                                    if (selected) Modifier.border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(13.dp))
+                                    else Modifier
+                                )
+                                .clickable {
+                                    val again = s.tapTool(tool)
+                                    if (again && tool == io.github.artcraftandroid.tooncraft.core.Tool.SMUDGE && s.liquifyActive()) {
+                                        popover = if (popover == Popover.LIQUIFY) null else Popover.LIQUIFY
+                                        anchor = Offset(toolsDockX + leftDockW / 2f, ty + toolBtnSize / 2f)
+                                    } else if (again && tool.hasBrush()) {
+                                        if (popover == Popover.BRUSHES) {
+                                            popover = null
+                                        } else {
+                                            s.openBrushLibrary()
+                                            popover = Popover.BRUSHES
+                                            anchor = Offset(toolsDockX + leftDockW / 2f, ty + toolBtnSize / 2f)
+                                        }
+                                    } else if (again && tool == io.github.artcraftandroid.tooncraft.core.Tool.PATH) {
+                                        popover = if (popover == Popover.ADD_SHAPE) null else Popover.ADD_SHAPE
+                                        anchor = Offset(toolsDockX + leftDockW / 2f, ty + toolBtnSize / 2f)
+                                    } else if (popover == Popover.BRUSHES || popover == Popover.ADD_SHAPE || popover == Popover.LIQUIFY) {
+                                        popover = null
+                                    }
+                                    vm.changed()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Canvas(Modifier.size(21.dp)) {
+                                drawIcon(
+                                    toolIcon(tool),
+                                    if (selected) Color.White else Color.White.copy(alpha = 0.72f),
+                                    Color.Transparent,
+                                )
                             }
-                            vm.changed()
+                        }
+                    }
+                }
+            }
+
+            if (showDualSliders) {
+                val sliderTopY = dockTop + totalLeftDockH - slidersSectionH
+                Box(
+                    Modifier
+                        .offset((toolsDockX + 10f).dp, (sliderTopY + 2f).dp)
+                        .size((leftDockW - 20f).dp, 1.dp)
+                        .background(Color(0x24FFFFFF)),
+                )
+                val singleSliderW = 18f
+                val sliderH = slidersSectionH - 16f
+                val leftSliderX = toolsDockX + 6f
+                val rightSliderX = toolsDockX + leftDockW - 6f - singleSliderW
+
+                At(leftSliderX, sliderTopY + 8f, singleSliderW, sliderH) {
+                    VerticalBarSlider(
+                        value = tools.size,
+                        checkered = false,
+                        modifier = Modifier.fillMaxSize(),
+                        onPress = {
+                            val opened = sliderPreviewPressed(s, false, leftSliderX + leftDockW, sliderTopY + 8f, 120f)
+                            if (opened != null) {
+                                popover = null
+                                sliderPreview = opened
+                            }
+                        },
+                        onLift = { sliderPreview = sliderPreviewLifted(sliderPreview, false, it) },
+                    ) {
+                        s.setBrushSize(it)
+                        vm.changed()
+                    }
+                }
+
+                At(rightSliderX, sliderTopY + 8f, singleSliderW, sliderH) {
+                    VerticalBarSlider(
+                        value = tools.strength,
+                        checkered = true,
+                        modifier = Modifier.fillMaxSize(),
+                        onPress = {
+                            val opened = sliderPreviewPressed(s, true, rightSliderX + leftDockW, sliderTopY + 8f, 120f)
+                            if (opened != null) {
+                                popover = null
+                                sliderPreview = opened
+                            }
+                        },
+                        onLift = { sliderPreview = sliderPreviewLifted(sliderPreview, true, it) },
+                    ) {
+                        s.setBrushStrength(it)
+                        vm.changed()
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // 3. RIGHT FLOATING COMPACT CAPSULE (Color Wheel + Layers + Properties)
+        // =====================================================================
+        val trashShown = remember(vm.version, propertiesOpen, propertiesTab) {
+            s.trashShown(if (propertiesOpen) propertiesTab == 1 else null)
+        }
+        val selected = remember(vm.version) { s.hasSelection() }
+        val rightBtnCount = 3 + (if (trashShown) 1 else 0) + (if (selected) 1 else 0)
+        val rightDockH = (rightBtnCount * 44f + 12f).coerceAtMost(availableDockH)
+
+        At(rightDockX, dockTop, rightDockW, rightDockH) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .shadow(12.dp, RoundedCornerShape(24.dp))
+                    .background(GlassSurface, RoundedCornerShape(24.dp))
+                    .border(1.dp, GlassBorder, RoundedCornerShape(24.dp))
+                    .blockTouches()
+                    .padding(vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val stops = remember(vm.version) { s.wellGradient(true) }
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            if (s.colourPanelFloating()) {
+                                s.closeColourPanel()
+                                vm.changed()
+                            } else {
+                                popover = if (popover == Popover.COLOUR) null else Popover.COLOUR
+                                anchor = Offset(rightDockX + rightDockW / 2f, dockTop + 26f)
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(Modifier.size(28.dp)) {
+                        if (stops.isEmpty()) {
+                            drawCircle(rgb(tools.colour), radius = 13f * density)
+                        } else {
+                            gradientWell(stops, 13f * density)
+                        }
+                        drawCircle(
+                            Color.White.copy(alpha = 0.85f),
+                            radius = 13.5f * density,
+                            style = Stroke(width = 1.6f * density),
+                        )
+                    }
+                }
+
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (layersOpen) GlassPillActive else Color.Transparent)
+                        .clickable { layersOpen = !layersOpen },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(Modifier.size(20.dp)) {
+                        drawIcon(
+                            Icon.LAYERS,
+                            if (layersOpen) Color.White else Color.White.copy(alpha = 0.78f),
+                            Color.Transparent,
+                        )
+                    }
+                }
+
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (propertiesOpen) GlassPillActive else Color.Transparent)
+                        .clickable { propertiesOpen = !propertiesOpen },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(Modifier.size(20.dp)) {
+                        drawIcon(
+                            Icon.PROPERTIES,
+                            if (propertiesOpen) Color.White else Color.White.copy(alpha = 0.78f),
+                            Color.Transparent,
+                        )
+                    }
+                }
+
+                if (trashShown) {
+                    Box(
+                        Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                s.trash(if (propertiesOpen) propertiesTab == 1 else null)
+                                vm.changed()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.size(19.dp)) {
+                            drawIcon(Icon.TRASH, AccentBlue, Color.Transparent)
+                        }
+                    }
+                }
+
+                if (selected) {
+                    Box(
+                        Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                s.clearSelection()
+                                vm.changed()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.size(19.dp)) {
+                            drawIcon(Icon.CLEAR_SELECTION, Color.White.copy(alpha = 0.85f), Color.Transparent)
                         }
                     }
                 }
             }
         }
+
+        // =====================================================================
+        // 4. DOCKED LAYERS & PROPERTIES PANELS
+        // =====================================================================
+        val panelTop = dockTop
+        val panelBottom = h - effectiveTimelineH - 6f
+        val basePanelX = if (leftHanded) {
+            rightDockX + rightDockW + 8f
+        } else {
+            rightDockX - z.panelWidth - 8f
         }
-        Box(Modifier.offset((sides.otherX - (w - z.sideBar)).dp, 0.dp)) {
-            val os = scrollWithin(otherScroll, otherBarContent(), barH)
-            Window(w - z.sideBar, z.topBar, z.sideBar, barH, onScroll = { d -> otherScroll = scrollWithin(os + d, otherBarContent(), barH) }) {
-                Box(Modifier.offset(0.dp, (-os).dp)) {
-                    RightBar(s, vm, w, tools, if (propertiesOpen) propertiesTab == 1 else null, layersOpen, propertiesOpen, onLayers = { layersOpen = !layersOpen }, onProperties = { propertiesOpen = !propertiesOpen }, onColour = {
-                        // a second tap closes the picker, floating or not
-                        if (s.colourPanelFloating()) {
-                            s.closeColourPanel()
-                            vm.changed()
-                        } else {
-                            popover = if (popover == Popover.COLOUR) null else Popover.COLOUR
-                            anchor = Offset(sides.otherX + z.sideBar / 2f, z.topBar + z.button / 2f - os)
-                        }
-                    })
-                }
-            }
-        }
-        // both open, they share the column: the layers part as tall as its rows, at most half
-        // (left-handed, the panel takes no room for the tool options' tab)
-        val panelTop = z.topBar + if (labels && tools.tool.hasOptions() && !tools.resting && !sides.leftHanded) z.labelsTab else 0f
-        val panelShift = sides.panelX - (w - z.sideBar - z.panelWidth)
-        val panelBottom = h - timelineH
-        // the canvas moves to the middle of the room beside the docked panel (while it fits there)
-        val panelColumn = if ((layersOpen || propertiesOpen) && !full) z.panelWidth * density else 0f
+        val panelShift = basePanelX - (w - z.sideBar - z.panelWidth)
+        val panelColumn = if ((layersOpen || propertiesOpen) && !full) (z.panelWidth + rightDockW + 16f) * density else 0f
         SideEffect {
             val before = s.viewMap()
-            if (sides.leftHanded) s.setPanelColumn(panelColumn, 0f) else s.setPanelColumn(0f, panelColumn)
+            if (leftHanded) s.setPanelColumn(panelColumn, 0f) else s.setPanelColumn(0f, panelColumn)
             if (s.viewMap() != before) vm.changed()
         }
         val split = if (layersOpen && propertiesOpen) {
@@ -519,41 +924,104 @@ fun EditorScreen(vm: CanvasViewModel) {
                 }
             }
         }
-        Timeline(s, vm, w, h - timelineH, timelineH, tl, renamingRow, onRenamed = { renamingRow = null }, onFps = { popover = if (popover == Popover.FPS) null else Popover.FPS }, onSettings = { which, x, y ->
-            popover = which
-            anchor = Offset(x, y)
-        }, onRowMenu = { row, x, y ->
-            menuRow = row
-            popover = Popover.ROW_MENU
-            anchor = Offset(x, y)
-        }, onKeyRowMenu = { x, y ->
-            popover = Popover.KEY_ROW_MENU
-            anchor = Offset(x, y)
-        }, onCellMenu = { row, x, y ->
-            menuRow = row
-            popover = Popover.CELL_MENU
-            anchor = Offset(x, y)
-        }, hierarchyOpen = popover == Popover.HIERARCHY, curvesOpen = popover == Popover.EASING, onHierarchy = {
-            popover = if (popover == Popover.HIERARCHY) null else Popover.HIERARCHY
-        }, onHierarchyButton = { hierarchyButton = it }, onCursorMenu = { x, y ->
-            popover = Popover.CURSOR_MENU
-            anchor = Offset(x, y)
-        }, onMarkerInfo = { i, x, y ->
-            markerIndex = i
-            markerAnchor = Offset(x, y)
-            pendingInfo = null
-            popover = Popover.MARKER_INFO
-        }, pendingInfo = pendingInfo, onInfoAnchor = { x, y ->
-            markerAnchor = Offset(x, y)
-            pendingInfo = null
-        })
-        // the hierarchy popover points at a button the folded timeline no longer shows
+
+        // =====================================================================
+        // 5. TIMELINE DOCK + FLOATING CANVAS STATUS CHIPS (FPS & Collapse)
+        // =====================================================================
+        if (!timelineHidden) {
+            Timeline(s, vm, w, h - timelineH, timelineH, tl, renamingRow, onRenamed = { renamingRow = null }, onFps = { popover = if (popover == Popover.FPS) null else Popover.FPS }, onSettings = { which, x, y ->
+                popover = which
+                anchor = Offset(x, y)
+            }, onRowMenu = { row, x, y ->
+                menuRow = row
+                popover = Popover.ROW_MENU
+                anchor = Offset(x, y)
+            }, onKeyRowMenu = { x, y ->
+                popover = Popover.KEY_ROW_MENU
+                anchor = Offset(x, y)
+            }, onCellMenu = { row, x, y ->
+                menuRow = row
+                popover = Popover.CELL_MENU
+                anchor = Offset(x, y)
+            }, hierarchyOpen = popover == Popover.HIERARCHY, curvesOpen = popover == Popover.EASING, onHierarchy = {
+                popover = if (popover == Popover.HIERARCHY) null else Popover.HIERARCHY
+            }, onHierarchyButton = { hierarchyButton = it }, onCursorMenu = { x, y ->
+                popover = Popover.CURSOR_MENU
+                anchor = Offset(x, y)
+            }, onMarkerInfo = { i, x, y ->
+                markerIndex = i
+                markerAnchor = Offset(x, y)
+                pendingInfo = null
+                popover = Popover.MARKER_INFO
+            }, pendingInfo = pendingInfo, onInfoAnchor = { x, y ->
+                markerAnchor = Offset(x, y)
+                pendingInfo = null
+            })
+        }
+
+        val chipRowY = if (timelineHidden) (h - 38f) else (h - timelineH - 36f)
+        val chipGroupW = 122f
+        val chipGroupX = (w - chipGroupW - 10f).coerceAtLeast(8f)
+        At(chipGroupX, chipRowY, chipGroupW, 28f) {
+            Row(
+                Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .height(28.dp)
+                        .shadow(6.dp, RoundedCornerShape(10.dp))
+                        .background(GlassSurface, RoundedCornerShape(10.dp))
+                        .border(1.dp, GlassBorder, RoundedCornerShape(10.dp))
+                        .blockTouches()
+                        .clickable { popover = if (popover == Popover.FPS) null else Popover.FPS }
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Label("${tl.fps} fps", 11f, Color.White.copy(alpha = 0.9f), semibold = true)
+                }
+
+                Box(
+                    Modifier
+                        .size(28.dp)
+                        .shadow(6.dp, RoundedCornerShape(10.dp))
+                        .background(GlassSurface, RoundedCornerShape(10.dp))
+                        .border(1.dp, GlassBorder, RoundedCornerShape(10.dp))
+                        .blockTouches()
+                        .clickable {
+                            timelineHidden = !timelineHidden
+                            vm.changed()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(Modifier.size(12.dp)) {
+                        val u = density
+                        val path = Path().apply {
+                            if (timelineHidden) {
+                                moveTo(2f * u, 8f * u)
+                                lineTo(6f * u, 4f * u)
+                                lineTo(10f * u, 8f * u)
+                            } else {
+                                moveTo(2f * u, 4f * u)
+                                lineTo(6f * u, 8f * u)
+                                lineTo(10f * u, 4f * u)
+                            }
+                        }
+                        drawPath(
+                            path,
+                            Color.White.copy(alpha = 0.9f),
+                            style = Stroke(width = 1.8f * u, cap = StrokeCap.Round),
+                        )
+                    }
+                }
+            }
+        }
+
         LaunchedEffect(tl.expanded) { if (!tl.expanded && popover == Popover.HIERARCHY) popover = null }
 
-        // the breadcrumb while a symbol is open
         val crumb = remember(vm.version) { s.symbolPath() }
         if (crumb != null && !full) Crumb(s, vm, crumb)
-        // the backup reminder's card, above the breadcrumb, under the panels and popovers
         BackupReminder(s, vm, w, h, shown = !full)
         if (helpOpen) {
             HelpCard(w, h, onClose = { helpOpen = false }, onShareLog = {
@@ -565,36 +1033,27 @@ fun EditorScreen(vm: CanvasViewModel) {
             })
         }
         HelpPages(vm, w, h)
-        // leaving waits on the project's save: no input meanwhile, and (a slow save) a notice saying so
         if (vm.leaving) LeavingBox(vm.leavingShown)
-        // a save that failed, told once; a leave's offers to leave without saving
         vm.saveTrouble?.let { t ->
             Alert(w, h, t.title, t.message, listOf("OK" to false) + listOfNotNull(t.leave?.let { it to true })) { picked ->
                 vm.saveTrouble = null
                 if (picked == 1) vm.leaveUnsaved()
             }
         }
-        // no GPU device for the canvas, either way, told once
         vm.canvasTrouble?.let { t -> Alert(w, h, t.title, t.message, listOf("OK" to false)) { vm.canvasTrouble = null } }
-        // Share Log (the Help card's) couldn't make the log ready
         vm.logTrouble?.let { m -> Alert(w, h, "Share Log", m, listOf("OK" to false)) { vm.logTrouble = null } }
-        // the quick guide, the first time the editor comes on (and its others when due)
         LaunchedEffect(Unit) {
             s.editorShown()
             vm.changed()
         }
         QuickGuideCard(s, vm, w, h)
-        // a plugin's panel or a filter's, and safe mode's question after a start that followed a crash
         PluginPanelView(vm, w, h)
         DrawnPanelView(vm, w, h)
         WebPanelView(vm, w, h)
         SafeModeAsk(vm, w, h)
 
-        // a notice from the core (taken by the view model at each change), shown for a moment
         vm.canvasNotice?.let { (n, count) -> NoticeBox(n, count) { vm.canvasNotice = null } }
 
-        // the colour picker: a popover, or (dragged off its button) floating as a panel, kept the
-        // same through the change so a drag carries on
         if (colourShown) ColourPopover(s, vm, w, h, anchor.x, anchor.y) { if (popover == Popover.COLOUR) popover = null }
         when (popover) {
             Popover.MENU -> MenuPopover(s.guideMenu(), w, pluginMenuRows(vm), onPick = { item ->
@@ -625,7 +1084,6 @@ fun EditorScreen(vm: CanvasViewModel) {
                 val groups = s.rowAddMenu().map { g -> g.map { it to rowAddLabel(it) } }
                 MenuAbove(w, anchor.x, anchor.y, 230f, groups, onClose = { popover = null }, screenH = h) { item ->
                     popover = null
-                    // Audio asks how: the Add Audio alert
                     when (item) {
                         io.github.artcraftandroid.tooncraft.core.RowAddItem.AUDIO -> addAudio = true
                         io.github.artcraftandroid.tooncraft.core.RowAddItem.VIDEO,
@@ -640,8 +1098,6 @@ fun EditorScreen(vm: CanvasViewModel) {
             Popover.ROW_MENU -> {
                 val row = tl.rows.firstOrNull { it.index.toInt() == menuRow }
                 val groups: List<List<Pair<Any, String>>> = s.rowMenu(menuRow.toUInt()).map { g -> g.map { it as Any to rowActionLabel(it) } } + pluginGroup(vm, io.github.artcraftandroid.tooncraft.core.PluginPlace.ROW)
-                // right of the row's header (the anchor is its top middle)
-                val z = Look.sizes
                 val header = Bounds(anchor.x - z.layerColumn / 2f, anchor.y, z.layerColumn, z.timelineRow)
                 TimelineMenu(TimelineMenuKind.ROW, header, w, h, 230f, groups, onClose = { popover = null }, icon = { if (it is RowAction) rowActionIcon(it) else Icon.SETTINGS_PLUGINS }) { action ->
                     popover = null
@@ -649,7 +1105,6 @@ fun EditorScreen(vm: CanvasViewModel) {
                         vm.plugins.runAction(action.key)
                         vm.pluginsChanged()
                     } else if (action == RowAction.RENAME) {
-                        // a row's name, or the paper's at its place after the last row
                         val name = row?.name ?: tl.paperName.takeIf { menuRow == tl.paperIndex.toInt() }
                         if (name != null) renamingRow = menuRow to name
                     } else if (action is RowAction) {
@@ -671,7 +1126,6 @@ fun EditorScreen(vm: CanvasViewModel) {
                 }
             }
             Popover.KEY_MENU -> {
-                // a selected key tapped again, or a selected row's empty frame
                 val groups = s.keyMenu().map { g -> g.map { it to keyMenuActionLabel(it) } }
                 if (groups.isEmpty()) {
                     popover = null
@@ -699,7 +1153,6 @@ fun EditorScreen(vm: CanvasViewModel) {
             Popover.SCENES -> ScenesPopover(s, vm, w, h) { popover = null }
             Popover.HIERARCHY -> HierarchyPopover(s, vm, w, h, hierarchyButton.x, hierarchyButton.y) { popover = null }
             Popover.CELL_MENU -> {
-                // a transform row's cell menu: its one item opens the popover
                 val words = remember(vm.version, menuRow) { s.rowCellMenu(menuRow.toUInt()) }
                 if (words == null) {
                     popover = null
@@ -724,7 +1177,6 @@ fun EditorScreen(vm: CanvasViewModel) {
             }) { popover = null }
             Popover.MARKER_INFO -> {
                 val i = markerIndex
-                // shown once its marker is laid out (Set Marker's waits a frame)
                 if (i == null) {
                     popover = null
                 } else if (pendingInfo == null) {
@@ -757,7 +1209,6 @@ fun EditorScreen(vm: CanvasViewModel) {
             }
         }
         sliderPreview?.let { at -> SliderPreviewPopover(s, vm, w, at) { sliderPreview = null } }
-        // Perspective or Warp picked on a layer without a selection: edit its whole content?
         val scalingAsk = remember(version) { s.scalingPrompt() }
         if (scalingAsk != null) {
             Alert(w, h, scalingAsk.title, scalingAsk.message, listOf("Cancel" to false, scalingAsk.confirm to true)) { choice ->
@@ -765,10 +1216,8 @@ fun EditorScreen(vm: CanvasViewModel) {
                 vm.changed()
             }
         }
-        // sound: the Add Audio alert, the recording sheet
         SoundLayer(s, vm, version, w, h, addAudio) { addAudio = false }
         MediaLayer(s, vm, w, h, addMedia) { addMedia = null }
-        // Warp mode picked on a layer without a selection or a Warp effect: add one?
         val warpAsk = remember(version) { s.warpPrompt() }
         if (warpAsk != null) {
             val buttons = mutableListOf("Cancel" to false, "Add Effect" to true)
@@ -784,7 +1233,6 @@ fun EditorScreen(vm: CanvasViewModel) {
                 vm.changed()
             }
         }
-        // a property row's Migrate Legacy Keyframes: go ahead?
         val migrateAsk = remember(version) { s.migratePrompt() }
         if (migrateAsk != null) {
             Alert(w, h, migrateAsk.title, migrateAsk.message, listOf("Cancel" to false, migrateAsk.confirm to false)) { choice ->
@@ -792,7 +1240,6 @@ fun EditorScreen(vm: CanvasViewModel) {
                 vm.changed()
             }
         }
-        // the curves button with no keyframe to show
         val curvesAlert = remember(version) { s.curvesAlert() }
         if (curvesAlert != null) {
             Alert(w, h, curvesAlert, "", listOf("OK" to false)) {
@@ -800,7 +1247,6 @@ fun EditorScreen(vm: CanvasViewModel) {
                 vm.changed()
             }
         }
-        // a drag refused by a locked group: unlock it?
         val lockedAsk = remember(version) { s.lockedGroupPrompt() }
         if (lockedAsk != null) {
             Alert(w, h, lockedAsk.title, lockedAsk.message, listOf("Cancel" to false, lockedAsk.confirm to true)) { choice ->
@@ -810,14 +1256,10 @@ fun EditorScreen(vm: CanvasViewModel) {
         }
         val settingsTab = vm.settingsTab
         if (settingsTab != null) SettingsSheet(s, vm, w, h, settingsTab, vm.settingsToFill) { vm.settingsTab = null }
-        // the Library sheet over the editor while it is open (its pickers kept while it isn't: files picked as
-        // the screen was made again come in all the same)
         val libraryPicker = rememberSystemLibraryPicker { files -> takeLibraryFiles(s, vm, files) }
         if (vm.clipLibrary) ClipLibrarySheet(s, vm, w, h, libraryPicker) { vm.closeLibrary() }
-        // the brush editor over everything while it is open
         val brushEditor = remember(version) { s.brushEditor() }
         if (brushEditor != null) BrushEditorScreen(s, vm, brushEditor, w, h)
-        // the Export page over everything while it is open
         if (vm.exporting) ExportScreen(s, vm, w, h) {
             vm.exporting = false
             vm.changed()
@@ -1009,6 +1451,76 @@ private fun io.github.artcraftandroid.tooncraft.core.Tool.hasBrush(): Boolean = 
  * lift's last moment is dropped (the core's grip). [onPress] and [onLift] say when it is taken and
  * how it was let go.
  */
+/**
+ * Procreate-style vertical capsule slider for Brush Size and Opacity/Strength inside the left dock.
+ */
+@Composable
+fun VerticalBarSlider(
+    value: Float,
+    checkered: Boolean = false,
+    modifier: Modifier,
+    onPress: () -> Unit = {},
+    onLift: (BarSliderLift) -> Unit = {},
+    onChange: (Float) -> Unit,
+) {
+    val change by rememberUpdatedState(onChange)
+    val pressed by rememberUpdatedState(onPress)
+    val lifted by rememberUpdatedState(onLift)
+    Canvas(
+        modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                val u = density
+                val pad = 8f * u
+                val usable = (size.height - 2f * pad).coerceAtLeast(1f)
+                fun toVal(py: Float) = (1f - ((py - pad) / usable)).coerceIn(0f, 1f)
+                down.consume()
+                var current = toVal(down.position.y)
+                change(current)
+                pressed()
+                val released = drag(down.id) {
+                    current = toVal(it.position.y)
+                    change(current)
+                    it.consume()
+                }
+                lifted(BarSliderLift(current, released))
+            }
+        },
+    ) {
+        val u = density
+        val pad = 8f * u
+        val trackW = 5f * u
+        val cx = size.width / 2f
+        val topY = pad
+        val bottomY = size.height - pad
+        val trackH = (bottomY - topY).coerceAtLeast(1f)
+        val v = value.coerceIn(0f, 1f)
+        val knobY = bottomY - v * trackH
+
+        drawRoundRect(
+            color = if (checkered) Color(0x38FFFFFF) else Color(0x28FFFFFF),
+            topLeft = Offset(cx - trackW / 2f, topY),
+            size = Size(trackW, trackH),
+            cornerRadius = CornerRadius(trackW / 2f),
+        )
+
+        val fillH = (bottomY - knobY).coerceAtLeast(0f)
+        if (fillH > 0f) {
+            drawRoundRect(
+                color = if (checkered) Color(0xCCFFFFFF) else Color(0xB8FFFFFF),
+                topLeft = Offset(cx - trackW / 2f, knobY),
+                size = Size(trackW, fillH),
+                cornerRadius = CornerRadius(trackW / 2f),
+            )
+        }
+
+        val knobR = 6.5f * u
+        drawCircle(Color.Black.copy(alpha = 0.35f), radius = knobR + u, center = Offset(cx, knobY + u))
+        drawCircle(Color(0xFF14141A), radius = knobR, center = Offset(cx, knobY))
+        drawCircle(Color.White, radius = knobR, center = Offset(cx, knobY), style = Stroke(width = 1.8f * u))
+    }
+}
+
 @Composable
 fun BarSlider(value: Float, modifier: Modifier, onPress: () -> Unit = {}, onLift: (BarSliderLift) -> Unit = {}, onChange: (Float) -> Unit) {
     val t = Look.theme
@@ -1119,7 +1631,7 @@ private fun RightBar(
 
 /** A popover's card: the panel colour, a thin edge, corners 14. */
 fun Modifier.popoverCard(): Modifier =
-    background(rgb(Look.theme.background3), RoundedCornerShape(14.dp)).border(1.dp, rgb(Look.theme.popoverBorder), RoundedCornerShape(14.dp))
+    background(GlassSurfaceElevated, RoundedCornerShape(16.dp)).border(1.dp, GlassBorder, RoundedCornerShape(16.dp))
 
 /**
  * A popover's arrow beside its card: its tip at ([tipX], [tipY]), [depth] deep, its base [half] each way on the card's

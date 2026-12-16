@@ -502,28 +502,35 @@ private fun shareFile(file: SharedFile?, context: android.content.Context) {
 fun BrushEditorScreen(s: Session, vm: CanvasViewModel, view: BrushEditorView, w: Float, h: Float) {
     val t = Look.theme
     Box(Modifier.fillMaxSize().background(rgb(t.background2)).blockTouches())
-    // a rail of icons, or on a wide screen a sidebar of icons and labels with the page moved past it
     val l = remember(w) { brushEditorLayout(w) }
-    ScratchPad(s, vm, view, w, h, l)
-    EditorHeader(s, vm, l)
-    TabRail(s, vm, view, l)
-    if (view.picker != null) Picker(s, vm, view, h, l) else Options(s, vm, view, h, l)
+    val portraitPhone = w < 540f
+    val contentTopY = if (portraitPhone) 186f else Z.editorHeader
+    ScratchPad(s, vm, view, w, h, l, portraitPhone)
+    EditorHeader(s, vm, w, l, portraitPhone)
+    TabRail(s, vm, view, h, l, contentTopY)
+    if (view.picker != null) Picker(s, vm, view, w, h, l, contentTopY) else Options(s, vm, view, w, h, l, contentTopY)
     view.textures?.let { TexturesSheet(s, vm, it, w, h) }
 }
 
 @Composable
-private fun ScratchPad(s: Session, vm: CanvasViewModel, view: BrushEditorView, w: Float, h: Float, l: BrushEditorLayout) {
+private fun ScratchPad(s: Session, vm: CanvasViewModel, view: BrushEditorView, w: Float, h: Float, l: BrushEditorLayout, portraitPhone: Boolean) {
     val density = LocalDensity.current.density
-    val padX = Z.padX + l.shift
-    val pw = ((w - padX) * density).toInt().coerceAtLeast(1)
-    val ph = ((h - Z.editorHeader) * density).toInt().coerceAtLeast(1)
+    val tools = remember(vm.version) { s.toolState() }
+    val padLeft = if (portraitPhone) 10f else (Z.padX + l.shift)
+    val padTop = if (portraitPhone) 54f else Z.editorHeader
+    val padW = if (portraitPhone) (w - 20f).coerceAtLeast(1f) else (w - padLeft).coerceAtLeast(1f)
+    val padH = if (portraitPhone) 96f else (h - Z.editorHeader).coerceAtLeast(1f)
+    val pw = (padW * density).toInt().coerceAtLeast(1)
+    val ph = (padH * density).toInt().coerceAtLeast(1)
     LaunchedEffect(pw, ph) {
         s.scratchResize(pw.toUInt(), ph.toUInt())
         vm.changed()
     }
     val picture = remember(view.scratchVersion, pw, ph) { s.scratchPicture()?.image() }
     Box(
-        Modifier.offset(padX.dp, Z.editorHeader.dp).size((w - padX).dp, (h - Z.editorHeader).dp).background(BrushColours.pad)
+        Modifier.offset(padLeft.dp, padTop.dp).size(padW.dp, padH.dp)
+            .background(BrushColours.pad, RoundedCornerShape(if (portraitPhone) 10.dp else 0.dp))
+            .then(if (portraitPhone) Modifier.border(1.dp, rgb(Look.theme.popoverBorder), RoundedCornerShape(10.dp)).clip(RoundedCornerShape(10.dp)) else Modifier)
             .pointerInput(view.textures) {
                 if (view.textures != null) return@pointerInput
                 awaitEachGesture {
@@ -546,24 +553,56 @@ private fun ScratchPad(s: Session, vm: CanvasViewModel, view: BrushEditorView, w
     ) {
         if (picture != null) Image(picture, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
     }
+    if (portraitPhone) {
+        val barTop = padTop + padH + 4f
+        val halfW = ((padW - 12f) / 2f).coerceAtLeast(40f)
+        BarSlider(tools.size, Modifier.offset(padLeft.dp, barTop.dp).size(halfW.dp, 28.dp)) {
+            s.setBrushSize(it)
+            vm.changed()
+        }
+        BarSlider(tools.strength, Modifier.offset((padLeft + halfW + 12f).dp, barTop.dp).size(halfW.dp, 28.dp)) {
+            s.setBrushStrength(it)
+            vm.changed()
+        }
+    }
 }
 
 @Composable
-private fun HeaderButton(x: Float, label: String, fill: UInt, onTap: () -> Unit) {
+private fun HeaderButton(x: Float, label: String, fill: UInt, width: Float = Z.editorButtonWidth, fontSize: Float = Z.editorButtonSize, onTap: () -> Unit) {
     val t = Look.theme
-    // Done's label on the accent in the selected foreground
-    val ink = if (fill == t.accent2) t.selectedForeground else t.foreground
+    val ink = if (fill == t.accent2 || fill == t.accent1) t.selectedForeground else t.foreground
     Box(
-        Modifier.offset(x.dp, Z.editorButtonY.dp).size(Z.editorButtonWidth.dp, Z.editorButtonHeight.dp)
+        Modifier.offset(x.dp, Z.editorButtonY.dp).size(width.dp, Z.editorButtonHeight.dp)
             .background(rgb(fill), RoundedCornerShape(8.dp)).tap(onTap),
         contentAlignment = Alignment.Center,
-    ) { T(label, Z.editorButtonSize, rgb(ink)) }
+    ) { T(label, fontSize, rgb(ink)) }
 }
 
 @Composable
-private fun EditorHeader(s: Session, vm: CanvasViewModel, l: BrushEditorLayout) {
+private fun EditorHeader(s: Session, vm: CanvasViewModel, w: Float, l: BrushEditorLayout, portraitPhone: Boolean) {
     val t = Look.theme
     val tools = remember(vm.version) { s.toolState() }
+    if (portraitPhone) {
+        LeftAt(12f, 10f, 110f, 30f) { T("Brush Editor", 15.5f, BrushColours.title, FontWeight.Bold) }
+        val btnW = ((w - 134f) / 3f).coerceIn(58f, 84f)
+        val gap = 6f
+        val clearX = w - 10f - btnW
+        val cancelX = clearX - gap - btnW
+        val doneX = cancelX - gap - btnW
+        HeaderButton(doneX, "Done", t.accent1, width = btnW, fontSize = 13.5f) {
+            s.closeBrushEditor(true)
+            vm.changed()
+        }
+        HeaderButton(cancelX, "Cancel", t.quietButton, width = btnW, fontSize = 13.5f) {
+            s.closeBrushEditor(false)
+            vm.changed()
+        }
+        HeaderButton(clearX, "Clear", t.quietButton, width = btnW, fontSize = 13.5f) {
+            s.clearScratch()
+            vm.changed()
+        }
+        return
+    }
     if (l.titleOneLine) {
         LeftAt(Z.editorTitleX, l.titleY - 15f, 220f, 30f) { T("Brush Editor", l.titleSize, BrushColours.title, FontWeight.Bold) }
     } else {
@@ -595,84 +634,92 @@ private fun EditorHeader(s: Session, vm: CanvasViewModel, l: BrushEditorLayout) 
 }
 
 @Composable
-private fun TabRail(s: Session, vm: CanvasViewModel, view: BrushEditorView, l: BrushEditorLayout) {
+private fun TabRail(s: Session, vm: CanvasViewModel, view: BrushEditorView, h: Float, l: BrushEditorLayout, topY: Float) {
     val t = Look.theme
-    var y = Z.editorHeader + Z.contentTop
-    @Composable
-    fun Chip(y: Float) {
-        Box(Modifier.offset(l.tabChipX.dp, (y + 1f).dp).size(l.tabChipWidth.dp, (Z.tabRow - 2f).dp).background(rgb(t.accent2), RoundedCornerShape(9.dp)))
-    }
-    for (tab in view.tabs) {
-        val on = tab == view.tab
-        val rowY = y
-        if (on) Chip(rowY)
-        val colour = if (on) rgb(t.selectedForeground) else BrushColours.tabLabel
-        val under = if (on) rgb(t.accent2) else rgb(t.background2)
-        Box(Modifier.offset(0.dp, rowY.dp).size(l.tabRail.dp, Z.tabRow.dp).tap {
-            s.selectEditorTab(tab)
-            vm.changed()
-        })
-        val label = editorTabLabel(tab)
-        if (l.wide) {
-            // the sidebar: the icon and its label side by side, on the row's middle
-            At(l.tabIconX - 25f, rowY + Z.tabRow / 2f - 25f, 50f, 50f) { Canvas(Modifier.fillMaxSize()) { drawIcon(editorTabIcon(tab), colour, under) } }
-            LeftAt(l.tabLabelX, rowY + Z.tabRow / 2f - 12f, l.tabRail - l.tabLabelX, 24f) { T(label, l.tabLabelSize, colour) }
-        } else {
-            At(l.tabIconX - 25f, rowY + 20.5f - 25f, 50f, 50f) { Canvas(Modifier.fillMaxSize()) { drawIcon(editorTabIcon(tab), colour, under) } }
-            val lines = if (label.contains(' ') && (tab == EditorTab.DUAL_BRUSH || tab == EditorTab.COLOUR_DYNAMICS)) label.split(' ') else listOf(label)
-            if (lines.size == 1) {
-                At(0f, rowY + 39.75f - 8f, Z.tabRail, 16f) { T(label, Z.tabLabelSize, colour, align = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
-            } else {
-                lines.forEachIndexed { k, line ->
-                    At(0f, rowY + 36f + k * 8f - 6f, Z.tabRail, 12f) { T(line, 8.5f, colour, align = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+    val railScroll = rememberScrollState()
+    Column(
+        Modifier.offset(0.dp, topY.dp).size(l.tabRail.dp, (h - topY).coerceAtLeast(40f).dp)
+            .verticalScroll(railScroll)
+            .padding(top = Z.contentTop.dp, bottom = 16.dp),
+    ) {
+        @Composable
+        fun TabEntry(tab: EditorTab) {
+            val on = tab == view.tab
+            val colour = if (on) rgb(t.selectedForeground) else BrushColours.tabLabel
+            val under = if (on) rgb(t.accent2) else rgb(t.background2)
+            Box(
+                Modifier.size(l.tabRail.dp, Z.tabRow.dp).tap {
+                    s.selectEditorTab(tab)
+                    vm.changed()
+                },
+            ) {
+                if (on) {
+                    Box(Modifier.offset(l.tabChipX.dp, 1.dp).size(l.tabChipWidth.dp, (Z.tabRow - 2f).dp).background(rgb(t.accent2), RoundedCornerShape(9.dp)))
+                }
+                val label = editorTabLabel(tab)
+                if (l.wide) {
+                    At(l.tabIconX - 25f, Z.tabRow / 2f - 25f, 50f, 50f) { Canvas(Modifier.fillMaxSize()) { drawIcon(editorTabIcon(tab), colour, under) } }
+                    LeftAt(l.tabLabelX, Z.tabRow / 2f - 12f, l.tabRail - l.tabLabelX, 24f) { T(label, l.tabLabelSize, colour) }
+                } else {
+                    At(l.tabIconX - 25f, 20.5f - 25f, 50f, 50f) { Canvas(Modifier.fillMaxSize()) { drawIcon(editorTabIcon(tab), colour, under) } }
+                    val lines = if (label.contains(' ') && (tab == EditorTab.DUAL_BRUSH || tab == EditorTab.COLOUR_DYNAMICS)) label.split(' ') else listOf(label)
+                    if (lines.size == 1) {
+                        At(0f, 39.75f - 8f, Z.tabRail, 16f) { T(label, Z.tabLabelSize, colour, align = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+                    } else {
+                        lines.forEachIndexed { k, line ->
+                            At(0f, 36f + k * 8f - 6f, Z.tabRail, 12f) { T(line, 8.5f, colour, align = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+                        }
+                    }
                 }
             }
         }
-        y += Z.tabRow
-        // with the dual brush on, its two brushes follow its tab
-        if (tab == EditorTab.DUAL_BRUSH) y = dualRows(s, vm, view, l, y) { Chip(it) }
-    }
-}
-
-/** The dual brush's two brushes' rows under its tab from [top] (with it on); the rows' bottom. */
-@Composable
-private fun dualRows(s: Session, vm: CanvasViewModel, view: BrushEditorView, l: BrushEditorLayout, top: Float, chip: @Composable (Float) -> Unit): Float {
-    var y = top
-    view.dual?.let { secondary ->
-        for (second in listOf(false, true)) {
-            val dy = y
-            if (second == secondary) chip(dy)
-            Box(Modifier.offset(0.dp, dy.dp).size(l.tabRail.dp, Z.tabRow.dp).tap {
-                s.selectDualBrush(second)
-                vm.changed()
-            })
-            At(l.tabIconX - 14f, dy + Z.tabRow / 2f - 14f, 28f, 28f) { Canvas(Modifier.fillMaxSize()) { drawCircle(Color.White) } }
-            y += Z.tabRow
+        for (tab in view.tabs) {
+            TabEntry(tab)
+            if (tab == EditorTab.DUAL_BRUSH) {
+                view.dual?.let { secondary ->
+                    for (second in listOf(false, true)) {
+                        Box(
+                            Modifier.size(l.tabRail.dp, Z.tabRow.dp).tap {
+                                s.selectDualBrush(second)
+                                vm.changed()
+                            },
+                        ) {
+                            if (second == secondary) {
+                                Box(Modifier.offset(l.tabChipX.dp, 1.dp).size(l.tabChipWidth.dp, (Z.tabRow - 2f).dp).background(rgb(t.accent2), RoundedCornerShape(9.dp)))
+                            }
+                            At(l.tabIconX - 14f, Z.tabRow / 2f - 14f, 28f, 28f) { Canvas(Modifier.fillMaxSize()) { drawCircle(Color.White) } }
+                        }
+                    }
+                }
+            }
         }
     }
-    return y
 }
 
 @Composable
-private fun Options(s: Session, vm: CanvasViewModel, view: BrushEditorView, h: Float, l: BrushEditorLayout) {
+private fun Options(s: Session, vm: CanvasViewModel, view: BrushEditorView, w: Float, h: Float, l: BrushEditorLayout, topY: Float) {
     val cards = remember(vm.version) { s.brushEditorCards() }
     val scroll = rememberScrollState()
     LaunchedEffect(view.tab) { scroll.scrollTo(0) }
+    val optX = Z.optionsX + l.shift
+    val optW = if (w < 540f) (w - optX).coerceAtLeast(180f) else Z.optionsWidth
+    val cardLeftPad = if (w < 540f) 6f else (Z.cardX - Z.optionsX)
+    val cardW = if (w < 540f) (optW - cardLeftPad - 10f).coerceAtLeast(160f) else Z.cardWidth
     Column(
-        Modifier.offset((Z.optionsX + l.shift).dp, Z.editorHeader.dp).size(Z.optionsWidth.dp, (h - Z.editorHeader).dp).verticalScroll(scroll)
-            .padding(top = Z.contentTop.dp, start = (Z.cardX - Z.optionsX).dp),
+        Modifier.offset(optX.dp, topY.dp).size(optW.dp, (h - topY).coerceAtLeast(40f).dp).verticalScroll(scroll)
+            .padding(top = Z.contentTop.dp, start = cardLeftPad.dp, bottom = 24.dp),
     ) {
         for (card in cards) {
-            Card(s, vm, card)
+            Card(s, vm, card, cardW)
             Spacer(Modifier.height(Z.cardGap.dp))
         }
     }
 }
 
 @Composable
-private fun Card(s: Session, vm: CanvasViewModel, card: EditorCard) {
+private fun Card(s: Session, vm: CanvasViewModel, card: EditorCard, cardW: Float = Z.cardWidth) {
     Column(
-        Modifier.width(Z.cardWidth.dp).height(card.height.dp).background(rgb(Look.theme.background4), RoundedCornerShape(Z.cardRadius.dp))
+        Modifier.width(cardW.dp).height(card.height.dp).background(rgb(Look.theme.background4), RoundedCornerShape(Z.cardRadius.dp))
             .padding(vertical = Z.cardPad.dp),
     ) {
         card.title?.let {
@@ -877,9 +924,11 @@ private fun shareBrush(s: Session, context: android.content.Context) {
 
 /** A picker's list in place of the options column, with its back button. */
 @Composable
-private fun Picker(s: Session, vm: CanvasViewModel, view: BrushEditorView, h: Float, l: BrushEditorLayout) {
+private fun Picker(s: Session, vm: CanvasViewModel, view: BrushEditorView, w: Float, h: Float, l: BrushEditorLayout, topY: Float) {
     val t = Look.theme
-    Column(Modifier.offset((Z.optionsX + l.shift).dp, 0.dp).size(Z.optionsWidth.dp, h.dp).background(rgb(t.background2)).blockTouches()) {
+    val optX = Z.optionsX + l.shift
+    val optW = if (w < 540f) (w - optX).coerceAtLeast(180f) else Z.optionsWidth
+    Column(Modifier.offset(optX.dp, topY.dp).size(optW.dp, (h - topY).coerceAtLeast(40f).dp).background(rgb(t.background2)).blockTouches()) {
         Row(
             Modifier.fillMaxWidth().height(Z.editorHeader.dp).background(rgb(t.background3)).tap {
                 s.openEditorPicker(null)

@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -1313,20 +1314,22 @@ private fun BottomBar(
     val noTexts = tl.paperSelected || tl.rows.any { it.selected && (it.camera || it.transformLayer || it.video) }
     val sound = tl.rows.any { it.selected && it.sound }
     val canSplit = remember(vm.version, sound) { sound && s.canSplitSound() }
-    val fromRight = when {
-        picked -> z.deleteKeyWidth + 20f + 40f + z.addKeyWidth
-        noTexts -> 0f
-        sound -> if (canSplit) 246f else 87f
-        else -> 349f
+    // Compact icon-only mobile footer (Add Drawing, Duplicate, Extend, Add/Delete Keyframe, Split)
+    val iconBtnW = 42f
+    val iconGap = 6f
+    val rightPad = 10f
+    val actionCount = when {
+        picked -> 2
+        noTexts -> 0
+        sound -> if (canSplit) 2 else 1
+        else -> 3
     }
-    // right of the layer column the bar scrolls when the texts at its right end would run into
-    // its icons
+    val fromRight = if (actionCount == 0) 0f else actionCount * iconBtnW + (actionCount - 1) * iconGap + rightPad + 8f
     val fit = bottomBarFit(w, fromRight, z.barIconsEnd + if (picked) 44f else 0f)
     val scroll = rememberScrollState()
     val density = LocalDensity.current.density
     val left = z.layerColumn
     ScrolledBar(left, top, w - left, 44f, fit.content - left, scroll) {
-        // places along the bar from the timeline's left; the texts from its right edge, moved clear
         val at = { x: Float -> x - left }
         val right = w + fit.shift - left
         At(at(220f), 0f, 44f, 44f) {
@@ -1335,8 +1338,6 @@ private fun BottomBar(
                 vm.changed()
             }
         }
-        // the Transform Hierarchy popover, pointing at its button where the bar shows it (told as the
-        // bar scrolls, not read while composing)
         val barTop by rememberUpdatedState(top)
         val tell by rememberUpdatedState(onHierarchyButton)
         LaunchedEffect(scroll, density) {
@@ -1349,46 +1350,82 @@ private fun BottomBar(
                 vm.changed()
             }
         }
-        val texts: List<Pair<Triple<String, Float, Float>, () -> Unit>> = when {
-            picked -> {
-                At(at(z.curvesX), 0f, 44f, 44f) {
-                    IconButton(Icon.CURVES, on = curvesOpen, modifier = Modifier.fillMaxSize()) {
-                        // the popover, or (no key to show) the core's alert
-                        if (s.openCurves()) onCurves(z.curvesX + 22f - scroll.value / density) else vm.changed()
-                    }
+        if (picked) {
+            At(at(z.curvesX), 0f, 44f, 44f) {
+                IconButton(Icon.CURVES, on = curvesOpen, modifier = Modifier.fillMaxSize()) {
+                    if (s.openCurves()) onCurves(z.curvesX + 22f - scroll.value / density) else vm.changed()
                 }
-                val deleteX = right - z.deleteKeyWidth - 20f
-                listOf(
-                    Triple("Add Keyframe", deleteX - 40f - z.addKeyWidth, z.addKeyWidth) to { s.addKeyframe() },
-                    Triple("Delete Keyframe", deleteX, z.deleteKeyWidth) to { s.deleteKeyframe() },
-                )
             }
+        }
+        val actions: List<Pair<String, () -> Unit>> = when {
+            picked -> listOf(
+                "add_key" to { s.addKeyframe() },
+                "del_key" to { s.deleteKeyframe() },
+            )
             noTexts -> emptyList()
             sound -> listOfNotNull(
-                if (canSplit) Triple("Split Audio Clip", right - 246f, 130f) to { s.splitSound() } else null,
-                Triple("Extend", right - 87f, 63f) to { s.extendDrawing() },
+                if (canSplit) "split" to { s.splitSound() } else null,
+                "extend" to { s.extendDrawing() },
             )
             else -> listOf(
-                Triple("Add Drawing", right - 349f, 106f) to { s.addDrawing() },
-                Triple("Duplicate", right - 206f, 82f) to { s.duplicateDrawing() },
-                Triple("Extend", right - 87f, 63f) to { s.extendDrawing() },
+                "add_drawing" to { s.addDrawing() },
+                "duplicate" to { s.duplicateDrawing() },
+                "extend" to { s.extendDrawing() },
             )
         }
-        for ((place, action) in texts) {
-            val (text, x, width) = place
-            // Add Drawing, Duplicate and Extend the same size (the measured capitals 11 high on each)
-            val size = when (text) {
-                "Add Keyframe", "Delete Keyframe" -> 16.5f
-                else -> 16f
-            }
-            At(x, 0f, width, 44f) {
+        actions.forEachIndexed { idx, (kind, action) ->
+            val fromEnd = actions.size - 1 - idx
+            val bx = right - rightPad - iconBtnW - fromEnd * (iconBtnW + iconGap)
+            At(bx, 3f, iconBtnW, 38f) {
                 Box(
-                    Modifier.fillMaxSize().clickable {
-                        action()
-                        vm.changed()
-                    },
+                    Modifier.fillMaxSize()
+                        .background(rgb(t.row), RoundedCornerShape(10.dp))
+                        .clickable {
+                            action()
+                            vm.changed()
+                        },
                     contentAlignment = Alignment.Center,
-                ) { Label(text, size, rgb(t.icon), overflow = true) }
+                ) {
+                    val fg = rgb(t.icon)
+                    val bg = rgb(t.row)
+                    when (kind) {
+                        "add_drawing" -> Canvas(Modifier.size(22.dp)) { drawIcon(Icon.ADD, fg, bg) }
+                        "duplicate" -> Canvas(Modifier.size(22.dp)) { drawIcon(Icon.ACTION_DUPLICATE, fg, bg) }
+                        "split" -> Canvas(Modifier.size(22.dp)) { drawIcon(Icon.ACTION_CUT, fg, bg) }
+                        "del_key" -> Canvas(Modifier.size(22.dp)) { drawIcon(Icon.TRASH, fg, bg) }
+                        "add_key" -> Canvas(Modifier.size(22.dp)) {
+                            val u = density
+                            val cx = size.width * 0.40f
+                            val cy = size.height * 0.52f
+                            val r = 5.5f * u
+                            val d = Path().apply {
+                                moveTo(cx, cy - r)
+                                lineTo(cx + r, cy)
+                                lineTo(cx, cy + r)
+                                lineTo(cx - r, cy)
+                                close()
+                            }
+                            drawPath(d, fg)
+                            val px = size.width * 0.78f
+                            val py = size.height * 0.28f
+                            val pr = 3.2f * u
+                            drawLine(fg, Offset(px - pr, py), Offset(px + pr, py), 1.8f * u, StrokeCap.Round)
+                            drawLine(fg, Offset(px, py - pr), Offset(px, py + pr), 1.8f * u, StrokeCap.Round)
+                        }
+                        "extend" -> Canvas(Modifier.size(22.dp)) {
+                            val u = density
+                            val cy = size.height / 2f
+                            val leftX = 3f * u
+                            val arrowTip = size.width - 7.5f * u
+                            val barX = size.width - 3.5f * u
+                            val strokeW = 1.9f * u
+                            drawLine(fg, Offset(leftX, cy), Offset(arrowTip, cy), strokeW, StrokeCap.Round)
+                            drawLine(fg, Offset(arrowTip - 4f * u, cy - 4f * u), Offset(arrowTip, cy), strokeW, StrokeCap.Round)
+                            drawLine(fg, Offset(arrowTip - 4f * u, cy + 4f * u), Offset(arrowTip, cy), strokeW, StrokeCap.Round)
+                            drawLine(fg, Offset(barX, cy - 6f * u), Offset(barX, cy + 6f * u), strokeW, StrokeCap.Round)
+                        }
+                    }
+                }
             }
         }
     }
